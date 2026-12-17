@@ -12,6 +12,7 @@
     "data:import": "node --env-file=.env scripts/import_map_data.mjs",
     "layout-rules:build": "tsc -p ../packages/layout-rules/tsconfig.json",
     "layout-rules:test": "npm --prefix ../packages/layout-rules test",
+    "dev:editor-token": "node scripts/dev-editor-token.mjs",
     "prebuild": "npm run layout-rules:build",
     "build": "nest build",
     "openapi": "npm run build && node scripts/export-openapi.mjs",

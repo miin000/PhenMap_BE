@@ -1,0 +1,19 @@
+import { Module } from '@nestjs/common';
+import { FACILITY_DB, createFacilityPool } from './database.js';
+import { FacilityMapController } from './facility-map.controller.js';
+import { FacilityMapService } from './facility-map.service.js';
+import { FacilityEditorController } from './facility-editor.controller.js';
+import { EditorAuthGuard } from './editor-auth.guard.js';
+import { FacilityEditorService } from './facility-editor.service.js';
+import { MapConfigAliasController } from './map-config-alias.controller.js';
+
+@Module({
+  controllers: [FacilityMapController, FacilityEditorController, MapConfigAliasController],
+  providers: [
+    FacilityMapService,
+    FacilityEditorService,
+    EditorAuthGuard,
+    { provide: FACILITY_DB, useFactory: createFacilityPool },
+  ],
+})
+export class FacilityMapModule {}
