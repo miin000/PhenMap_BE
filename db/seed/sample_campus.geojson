@@ -1,0 +1,31 @@
+{
+  "type": "FeatureCollection",
+  "name": "sample_campus_synthetic",
+  "metadata": {
+    "is_synthetic": true,
+    "source": "Development placeholders only; replace with surveyed QGIS geometry.",
+    "center_hint": [105.7412, 20.9606]
+  },
+  "features": [
+    {
+      "type": "Feature", "id": "campus-phenikaa-placeholder",
+      "properties": { "kind": "campus", "code": "PHENIKAA-SAMPLE", "name": "Phenikaa (dữ liệu giả)", "is_synthetic": true },
+      "geometry": { "type": "Polygon", "coordinates": [[[105.7399,20.9597],[105.7425,20.9597],[105.7425,20.9615],[105.7399,20.9615],[105.7399,20.9597]]] }
+    },
+    { "type": "Feature", "id": "A1", "properties": { "kind": "building", "code": "A1", "name": "Tòa A1 (placeholder)", "floor_count": 7, "is_synthetic": true }, "geometry": { "type": "Polygon", "coordinates": [[[105.7402,20.9602],[105.74038,20.9602],[105.74038,20.96032],[105.7402,20.96032],[105.7402,20.9602]]] } },
+    { "type": "Feature", "id": "A2", "properties": { "kind": "building", "code": "A2", "name": "Tòa A2 (placeholder)", "floor_count": 7, "is_synthetic": true }, "geometry": { "type": "Polygon", "coordinates": [[[105.74065,20.9602],[105.74083,20.9602],[105.74083,20.96032],[105.74065,20.96032],[105.74065,20.9602]]] } },
+    { "type": "Feature", "id": "A3", "properties": { "kind": "building", "code": "A3", "name": "Tòa A3 (placeholder)", "floor_count": 7, "is_synthetic": true }, "geometry": { "type": "Polygon", "coordinates": [[[105.7411,20.9602],[105.74128,20.9602],[105.74128,20.96032],[105.7411,20.96032],[105.7411,20.9602]]] } },
+    { "type": "Feature", "id": "A4", "properties": { "kind": "building", "code": "A4", "name": "Tòa A4 (placeholder)", "floor_count": 7, "is_synthetic": true }, "geometry": { "type": "Polygon", "coordinates": [[[105.74155,20.9602],[105.74173,20.9602],[105.74173,20.96032],[105.74155,20.96032],[105.74155,20.9602]]] } },
+    { "type": "Feature", "id": "A5", "properties": { "kind": "building", "code": "A5", "name": "Tòa A5 (placeholder)", "floor_count": 7, "is_synthetic": true }, "geometry": { "type": "Polygon", "coordinates": [[[105.7402,20.96065],[105.74038,20.96065],[105.74038,20.96077],[105.7402,20.96077],[105.7402,20.96065]]] } },
+    { "type": "Feature", "id": "A6", "properties": { "kind": "building", "code": "A6", "name": "Tòa A6 (placeholder)", "floor_count": 7, "is_synthetic": true }, "geometry": { "type": "Polygon", "coordinates": [[[105.74065,20.96065],[105.74083,20.96065],[105.74083,20.96077],[105.74065,20.96077],[105.74065,20.96065]]] } },
+    { "type": "Feature", "id": "A7", "properties": { "kind": "building", "code": "A7", "name": "Tòa A7 (placeholder)", "floor_count": 7, "is_synthetic": true }, "geometry": { "type": "Polygon", "coordinates": [[[105.7411,20.96065],[105.74128,20.96065],[105.74128,20.96077],[105.7411,20.96077],[105.7411,20.96065]]] } },
+    { "type": "Feature", "id": "A8", "properties": { "kind": "building", "code": "A8", "name": "Tòa A8 (placeholder)", "floor_count": 7, "is_synthetic": true }, "geometry": { "type": "Polygon", "coordinates": [[[105.74155,20.96065],[105.74173,20.96065],[105.74173,20.96077],[105.74155,20.96077],[105.74155,20.96065]]] } },
+    {
+      "type": "Feature", "id": "PARKING-1",
+      "properties": { "kind": "parking_lot", "name": "Bãi xe mẫu (placeholder)", "capacity": null, "vehicle_type": "mixed", "is_synthetic": true },
+      "geometry": { "type": "Polygon", "coordinates": [[[105.74035,20.95985],[105.74115,20.95985],[105.74115,20.95998],[105.74035,20.95998],[105.74035,20.95985]]] }
+    },
+    { "type": "Feature", "id": "GATE-1", "properties": { "kind": "gate", "name": "Cổng mẫu phía tây", "card_required": false, "is_synthetic": true }, "geometry": { "type": "Point", "coordinates": [105.74002,20.96005] } },
+    { "type": "Feature", "id": "GATE-2", "properties": { "kind": "gate", "name": "Cổng mẫu phía đông", "card_required": false, "is_synthetic": true }, "geometry": { "type": "Point", "coordinates": [105.74238,20.96005] } }
+  ]
+}
