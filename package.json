@@ -10,6 +10,7 @@
     "data:convert": "python scripts/convert_gpkg.py",
     "db:migrate": "node --env-file=.env scripts/migrate.mjs",
     "data:import": "node --env-file=.env scripts/import_map_data.mjs",
+    "verify:room-import": "node scripts/verify_room_import.mjs",
     "layout-rules:build": "tsc -p ../packages/layout-rules/tsconfig.json",
     "layout-rules:test": "npm --prefix ../packages/layout-rules test",
     "dev:editor-token": "node scripts/dev-editor-token.mjs",
@@ -30,7 +31,6 @@
     "test:e2e": "vitest run --config ./vitest.config.e2e.ts"
   },
   "dependencies": {
-    "@webgis/layout-rules": "file:../packages/layout-rules",
     "@keyv/redis": "^6.2.0",
     "@neon/config": "^1.14.18",
     "@neon/env": "^2.1.21",
@@ -41,7 +41,9 @@
     "@nestjs/observe": "^0.3.0",
     "@nestjs/platform-express": "^12.0.1",
     "@nestjs/swagger": "^12.1.3",
+    "@webgis/layout-rules": "file:../packages/layout-rules",
     "cache-manager": "^7.2.9",
+    "exceljs": "^4.4.0",
     "keyv": "^6.2.0",
     "pg": "^8.23.1",
     "reflect-metadata": "^0.2.2",
