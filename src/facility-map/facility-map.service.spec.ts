@@ -68,12 +68,14 @@ describe('FacilityMapService', () => {
         { id: 'spaces', count: 4, min_floor: 1, max_floor: 2, synthetic: true },
         { id: 'parking_lots', count: 1, synthetic: false },
         { id: 'gates', count: 2, synthetic: true },
+        { id: 'rooms', count: 0, min_floor: null, max_floor: null, synthetic: false },
       ] });
     const { service } = createService(query);
     expect(await service.getMeta()).toMatchObject({ dataset_version: version.id, campus: { bounds: [105, 20, 106, 21] } });
     const layers = await service.getLayers();
     expect(layers[0]).toMatchObject({ id: 'buildings', feature_count: 3, tile_url: `http://localhost:3001/api/v1/tiles/buildings/${version.id}/{z}/{x}/{y}.pbf` });
-    expect(layers.at(-1)).toMatchObject({ id: 'gates', feature_count: 2, tile_url: `http://localhost:3001/api/v1/tiles/gates/${version.id}/{z}/{x}/{y}.pbf` });
+    expect(layers.find((layer) => layer.id === 'gates')).toMatchObject({ id: 'gates', feature_count: 2, tile_url: `http://localhost:3001/api/v1/tiles/gates/${version.id}/{z}/{x}/{y}.pbf` });
+    expect(layers.at(-1)).toMatchObject({ id: 'rooms', feature_count: 0, tile_url: `http://localhost:3001/api/v1/tiles/rooms/${version.id}/{z}/{x}/{y}.pbf` });
   });
 
   it('includes versioned 2.5D raster templates in map config', async () => {
@@ -84,7 +86,8 @@ describe('FacilityMapService', () => {
         id: 'buildings', count: 3, synthetic: false,
       }, { id: 'floors', count: 30, min_floor: 1, max_floor: 30, synthetic: false },
       { id: 'spaces', count: 30, min_floor: 1, max_floor: 30, synthetic: true },
-      { id: 'parking_lots', count: 1, synthetic: false }, { id: 'gates', count: 2, synthetic: true }] })
+      { id: 'parking_lots', count: 1, synthetic: false }, { id: 'gates', count: 2, synthetic: true },
+      { id: 'rooms', count: 0, min_floor: null, max_floor: null, synthetic: false }] })
       .mockResolvedValueOnce({ rows: [{
         id: 'raster-set', azimuth_deg: 90, elevation_deg: 45, resolution_m: 0.25,
         minzoom: 14, maxzoom: 21, storage_prefix: `${version.id}/090`, bounds: [105, 20, 106, 21],
@@ -136,6 +139,7 @@ describe('FacilityMapService', () => {
     const result = await service.getBuildings({ limit: '50' });
     expect(result.features[0]).toMatchObject({ id, type: 'Feature', properties: { id, campus_id: 'campus-id', code: 'A9' } });
     expect(result.features[0]?.properties).not.toHaveProperty('dataset_version');
+    expect(query.mock.calls[1]?.[0]).toContain('JOIN facility.building e ON e.id=v.building_id');
     expect(query.mock.calls[2]?.[0]).toContain('dataset_version_id=$1');
   });
 

@@ -1,0 +1,756 @@
+import { randomUUID } from 'node:crypto';
+import {
+  BadRequestException,
+  ConflictException,
+  ForbiddenException,
+  Inject,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
+import {
+  isGridOrEdgeAligned,
+  rectWithinPolygon,
+  resizeRoomWidth,
+  roomOverlaps,
+  type Boundary,
+  type Point,
+  type Rect,
+} from '@webgis/layout-rules';
+import type { Pool, PoolClient, QueryResultRow } from 'pg';
+import { FACILITY_DB } from './database.js';
+import type { EditorActor } from './editor-auth.guard.js';
+import { FacilityEditorService } from './facility-editor.service.js';
+
+export type LayoutRoomState = 'placed' | 'unplaced' | 'deleted';
+export type LayoutRoomInput = {
+  room_id: string;
+  code: string;
+  room_type: string;
+  name: string;
+  capacity: number | null;
+  position_note: string | null;
+  state: LayoutRoomState;
+  confirm_delete?: boolean;
+  snap_disabled?: boolean;
+  asset_count?: number;
+  report_count?: number;
+  is_new?: boolean;
+  x?: number | null;
+  y?: number | null;
+  width_m?: number | null;
+  depth_m?: number | null;
+};
+export type LayoutSnapshot = { rooms: LayoutRoomInput[] };
+export type FloorLayoutPayload = LayoutSnapshot & { expected_version: number };
+export type BuildingLayoutConfigPayload = {
+  room_depth_m: number | null;
+  move_axis: 'x' | 'y' | 'both';
+  grid_m: number;
+  snap_threshold_px: number;
+  min_room_gap_m: number;
+  allow_shared_wall: boolean;
+};
+
+type CurrentRoom = LayoutRoomInput & { room_id: string; is_new: false };
+type RuleIssue = { rule: string; code: string; message: string; room_id?: string; room_code?: string };
+type FloorContext = {
+  floor_id: string;
+  building_id: string;
+  building_code: string;
+  floor_level: number;
+  floor_name: string;
+  rotation_deg: number;
+  footprint: Record<string, unknown> | null;
+  boundary: Boundary | null;
+  floor_inside_footprint: boolean;
+  room_depth_m: number | null;
+  move_axis: 'x' | 'y' | 'both';
+  grid_m: number;
+  snap_threshold_px: number;
+  min_room_gap_m: number;
+  allow_shared_wall: boolean;
+  room_types: Map<string, RoomTypeRule>;
+  rooms: CurrentRoom[];
+  layout_version: number;
+  dataset_version_id: string;
+};
+type RoomTypeRule = {
+  code: string;
+  name: string;
+  color: string;
+  fixed_depth: boolean;
+  width_resizable: boolean;
+  min_width_m: number | null;
+  max_width_m: number | null;
+  has_capacity: boolean;
+};
+
+@Injectable()
+export class FloorLayoutService {
+  constructor(
+    @Inject(FACILITY_DB) private readonly db: Pool,
+    private readonly facilityEditor: FacilityEditorService,
+  ) {}
+
+  async updateBuildingConfig(buildingId: string, body: BuildingLayoutConfigPayload, actor: EditorActor) {
+    assertUuid(buildingId, 'buildingId');
+    requirePermission(actor, 'config.edit');
+    validateBuildingConfig(body);
+    const client = await this.db.connect();
+    try {
+      await client.query('BEGIN');
+      const building = await client.query<{ code: string }>("SELECT code FROM facility.building WHERE id=$1 AND status='active' FOR UPDATE", [buildingId]);
+      if (!building.rowCount) throw new NotFoundException('Active building not found.');
+      await client.query(`INSERT INTO facility.building_layout_config(
+        building_id,room_depth_m,move_axis,grid_m,snap_threshold_px,min_room_gap_m,allow_shared_wall,allow_overlap,updated_at
+      ) VALUES($1,$2,$3,$4,$5,$6,$7,false,now())
+      ON CONFLICT(building_id) DO UPDATE SET room_depth_m=EXCLUDED.room_depth_m,move_axis=EXCLUDED.move_axis,
+        grid_m=EXCLUDED.grid_m,snap_threshold_px=EXCLUDED.snap_threshold_px,min_room_gap_m=EXCLUDED.min_room_gap_m,
+        allow_shared_wall=EXCLUDED.allow_shared_wall,updated_at=now()`, [
+        buildingId, body.room_depth_m, body.move_axis, body.grid_m, body.snap_threshold_px,
+        body.min_room_gap_m, body.allow_shared_wall,
+      ]);
+      await this.audit(client, actor.sub, 'layout.config.update', buildingId, 'success', { building_code: building.rows[0]!.code, ...body });
+      await client.query('COMMIT');
+      return { building_id: buildingId, ...body };
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally { client.release(); }
+  }
+
+  async getLayout(floorId: string, actor: EditorActor) {
+    assertUuid(floorId, 'floorId');
+    requirePermission(actor, 'layout.edit');
+    const context = await this.loadContext(this.db, floorId);
+    const groups = await this.db.query(`
+      SELECT g.id,g.kind,g.source_notation,g.source_key,
+        COALESCE(jsonb_agg(jsonb_build_object('room_id',m.room_id,'sort_order',m.sort_order)
+          ORDER BY m.sort_order) FILTER (WHERE m.room_id IS NOT NULL),'[]'::jsonb) AS members
+      FROM facility.room_group g LEFT JOIN facility.room_group_member m ON m.group_id=g.id
+      WHERE g.floor_id=$1 GROUP BY g.id ORDER BY g.created_at,g.id`, [floorId]);
+    const readVersion = await this.activeDataset();
+    return {
+      floor: {
+        id: context.floor_id, building_id: context.building_id, building_code: context.building_code,
+        level: context.floor_level, name: context.floor_name, boundary: context.boundary,
+        footprint: context.footprint, floor_inside_footprint: context.floor_inside_footprint,
+      },
+      config: {
+        room_depth_m: context.room_depth_m, move_axis: context.move_axis, grid_m: context.grid_m,
+        snap_threshold_px: context.snap_threshold_px, min_room_gap_m: context.min_room_gap_m,
+        allow_shared_wall: context.allow_shared_wall,
+      },
+      layout_version: context.layout_version,
+      dataset_version: readVersion.id,
+      room_types: [...context.room_types.values()],
+      rooms: context.rooms,
+      groups: groups.rows,
+    };
+  }
+
+  async getDraft(changeSetId: string, actor: EditorActor) {
+    assertUuid(changeSetId, 'changeSetId');
+    requirePermission(actor, 'layout.edit');
+    const result = await this.db.query<QueryResultRow & {
+      id: string; status: string; created_by: string; scope_floor_id: string;
+      based_layout_version: number; draft_payload: LayoutSnapshot;
+    }>(`SELECT id,status,created_by,scope_floor_id,based_layout_version,draft_payload
+      FROM facility.change_set WHERE id=$1 AND status='draft'`, [changeSetId]);
+    const draft = result.rows[0];
+    if (!draft) throw new NotFoundException('Draft change set not found.');
+    if (draft.created_by !== actor.sub && actor.role !== 'Admin') throw new ForbiddenException('Only the draft owner or an Admin can read this change set.');
+    const current = await this.loadContext(this.db, draft.scope_floor_id);
+    return {
+      change_set_id: draft.id, status: draft.status, floor_id: draft.scope_floor_id,
+      expected_version: draft.based_layout_version, rooms: draft.draft_payload.rooms ?? [],
+      layout: await this.getLayout(draft.scope_floor_id, actor),
+      version_conflict: current.layout_version !== draft.based_layout_version,
+      current_version: current.layout_version,
+    };
+  }
+
+  async discardDraft(changeSetId: string, actor: EditorActor) {
+    assertUuid(changeSetId, 'changeSetId');
+    requirePermission(actor, 'layout.edit');
+    const client = await this.db.connect();
+    try {
+      await client.query('BEGIN');
+      const result = await client.query<{ status: string; created_by: string; scope_floor_id: string }>(
+        'SELECT status,created_by,scope_floor_id FROM facility.change_set WHERE id=$1 FOR UPDATE', [changeSetId]);
+      const draft = result.rows[0];
+      if (!draft) throw new NotFoundException('Change set not found.');
+      if (draft.status !== 'draft') throw new ConflictException('Only a draft change set can be discarded.');
+      if (draft.created_by !== actor.sub && actor.role !== 'Admin') throw new ForbiddenException('Only the draft owner or an Admin can discard this change set.');
+      await client.query("UPDATE facility.change_set SET status='discarded' WHERE id=$1", [changeSetId]);
+      await this.audit(client, actor.sub, 'layout.draft.discard', draft.scope_floor_id, 'success', { change_set_id: changeSetId });
+      await client.query('COMMIT');
+      return { change_set_id: changeSetId, status: 'discarded' };
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally { client.release(); }
+  }
+
+  async createDraft(floorId: string, body: FloorLayoutPayload, actor: EditorActor) {
+    assertUuid(floorId, 'floorId');
+    requirePermission(actor, 'layout.edit');
+    validatePayload(body);
+    const client = await this.db.connect();
+    try {
+      await client.query('BEGIN');
+      const dataset = await this.activeDataset(client, true);
+      const floorLock = await client.query('SELECT id FROM facility.floor WHERE id=$1 AND status=\'active\' FOR UPDATE', [floorId]);
+      if (!floorLock.rowCount) throw new NotFoundException('Active floor not found.');
+      const context = await this.loadContext(client, floorId);
+      assertExpectedVersion(body.expected_version, context.layout_version);
+      const id = randomUUID();
+      const result = await client.query(`
+        INSERT INTO facility.change_set (
+          id,title,status,scope_floor_id,created_by,based_dataset_version_id,based_layout_version,draft_payload
+        ) VALUES ($1,$2,'draft',$3,$4,$5,$6,$7::jsonb)
+        RETURNING id,status,created_at,based_dataset_version_id,based_layout_version,draft_payload`, [
+        id, `Edit ${context.building_code} floor ${context.floor_level}`, floorId, actor.sub,
+        dataset.id, context.layout_version, JSON.stringify({ rooms: body.rooms }),
+      ]);
+      const validation = await this.validateSnapshot(client, floorId, body.rooms, context);
+      await this.audit(client, actor.sub, 'layout.draft.create', floorId, 'success', {
+        change_set_id: id, expected_version: body.expected_version,
+      });
+      await client.query('COMMIT');
+      return { ...result.rows[0], validation };
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally { client.release(); }
+  }
+
+  async saveDraft(changeSetId: string, body: FloorLayoutPayload, actor: EditorActor) {
+    assertUuid(changeSetId, 'changeSetId');
+    requirePermission(actor, 'layout.edit');
+    validatePayload(body);
+    const client = await this.db.connect();
+    try {
+      await client.query('BEGIN');
+      const dataset = await this.activeDataset(client, true);
+      const draftResult = await client.query<QueryResultRow & {
+        id: string; status: string; created_by: string; scope_floor_id: string;
+        based_dataset_version_id: string; based_layout_version: number;
+      }>(`SELECT id,status,created_by,scope_floor_id,based_dataset_version_id,based_layout_version
+        FROM facility.change_set WHERE id=$1 FOR UPDATE`, [changeSetId]);
+      const draft = draftResult.rows[0];
+      if (!draft) throw new NotFoundException('Change set not found.');
+      if (draft.status !== 'draft') throw new ConflictException('Only a draft change set can be edited.');
+      if (draft.created_by !== actor.sub && actor.role !== 'Admin') throw new ForbiddenException('Only the draft owner or an Admin can edit this change set.');
+      if (draft.based_dataset_version_id !== dataset.id) {
+        throw new ConflictException({ code: 'DATASET_VERSION_CONFLICT', message: 'The published map dataset changed after this draft was created.' });
+      }
+      const floorLock = await client.query('SELECT id FROM facility.floor WHERE id=$1 AND status=\'active\' FOR UPDATE', [draft.scope_floor_id]);
+      if (!floorLock.rowCount) throw new NotFoundException('Active floor not found.');
+      const context = await this.loadContext(client, draft.scope_floor_id);
+      assertExpectedVersion(body.expected_version, context.layout_version);
+      if (body.expected_version !== draft.based_layout_version) {
+        throw new ConflictException({ code: 'LAYOUT_VERSION_CONFLICT', expected_version: draft.based_layout_version, current_version: context.layout_version });
+      }
+      await client.query('UPDATE facility.change_set SET draft_payload=$2::jsonb WHERE id=$1', [
+        changeSetId, JSON.stringify({ rooms: body.rooms }),
+      ]);
+      const validation = await this.validateSnapshot(client, draft.scope_floor_id, body.rooms, context);
+      await this.audit(client, actor.sub, 'layout.draft.save', draft.scope_floor_id, 'success', {
+        change_set_id: changeSetId, expected_version: body.expected_version,
+      });
+      await client.query('COMMIT');
+      return { change_set_id: changeSetId, status: 'draft', based_layout_version: body.expected_version, validation };
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally { client.release(); }
+  }
+
+  async validateDraft(changeSetId: string, actor: EditorActor) {
+    assertUuid(changeSetId, 'changeSetId');
+    requirePermission(actor, 'layout.edit');
+    const result = await this.db.query<QueryResultRow & {
+      created_by: string; scope_floor_id: string; based_layout_version: number; draft_payload: LayoutSnapshot;
+    }>(`SELECT created_by,scope_floor_id,based_layout_version,draft_payload
+      FROM facility.change_set WHERE id=$1 AND status='draft'`, [changeSetId]);
+    const draft = result.rows[0];
+    if (!draft) throw new NotFoundException('Draft change set not found.');
+    if (draft.created_by !== actor.sub && actor.role !== 'Admin') throw new ForbiddenException('Only the draft owner or an Admin can validate this change set.');
+    const context = await this.loadContext(this.db, draft.scope_floor_id);
+    const versionConflict = draft.based_layout_version !== context.layout_version;
+    const issues = await this.validateSnapshot(this.db, draft.scope_floor_id, draft.draft_payload.rooms ?? [], context);
+    if (versionConflict) issues.unshift({
+      rule: 'VERSION', code: 'LAYOUT_VERSION_CONFLICT',
+      message: `Draft is based on layout ${draft.based_layout_version}; current layout is ${context.layout_version}.`,
+    });
+    return { change_set_id: changeSetId, expected_version: draft.based_layout_version, current_version: context.layout_version, valid: issues.length === 0, issues };
+  }
+
+  async publishDraft(changeSetId: string, actor: EditorActor) {
+    assertUuid(changeSetId, 'changeSetId');
+    requirePermission(actor, 'layout.edit');
+    requirePermission(actor, 'layout.publish');
+    const client = await this.db.connect();
+    try {
+      await client.query('BEGIN');
+      const activeDataset = await this.activeDataset(client, true);
+      const draftResult = await client.query<QueryResultRow & {
+        id: string; status: string; created_by: string; scope_floor_id: string;
+        based_dataset_version_id: string; based_layout_version: number; draft_payload: LayoutSnapshot;
+      }>(`SELECT id,status,created_by,scope_floor_id,based_dataset_version_id,based_layout_version,draft_payload
+        FROM facility.change_set WHERE id=$1 FOR UPDATE`, [changeSetId]);
+      const draft = draftResult.rows[0];
+      if (!draft) throw new NotFoundException('Change set not found.');
+      if (draft.status !== 'draft') throw new ConflictException('Only a draft change set can be published.');
+      if (draft.created_by !== actor.sub && actor.role !== 'Admin') throw new ForbiddenException('Only the draft owner or an Admin can publish this change set.');
+      if (draft.based_dataset_version_id !== activeDataset.id) {
+        throw new ConflictException({ code: 'DATASET_VERSION_CONFLICT', message: 'The published map dataset changed after this draft was created.' });
+      }
+      await client.query('SELECT id FROM facility.floor WHERE id=$1 AND status=\'active\' FOR UPDATE', [draft.scope_floor_id]);
+      const context = await this.loadContext(client, draft.scope_floor_id);
+      if (draft.based_layout_version !== context.layout_version) {
+        throw new ConflictException({ code: 'LAYOUT_VERSION_CONFLICT', expected_version: draft.based_layout_version, current_version: context.layout_version });
+      }
+      const rooms = draft.draft_payload.rooms ?? [];
+      const issues = await this.validateSnapshot(client, draft.scope_floor_id, rooms, context);
+      if (issues.length) {
+        throw new ConflictException({ code: 'LAYOUT_VALIDATION_FAILED', message: 'Resolve every server validation issue before publishing.', issues });
+      }
+      const timestamp = await client.query<{ published_at: Date }>('SELECT transaction_timestamp() AS published_at');
+      const publishedAt = timestamp.rows[0]!.published_at;
+      const nextDatasetId = randomUUID();
+      const datasetVersion = `layout-${Date.now().toString(36)}-${nextDatasetId.slice(0, 8)}`;
+      await client.query(`INSERT INTO facility.dataset_version (id,version,source_name,source_checksum,status,change_set_id)
+        VALUES($1,$2,'floor-editor',$3,'loading',$4)`, [nextDatasetId, datasetVersion, `layout:${changeSetId}`, changeSetId]);
+      const nextLayoutVersion = context.layout_version + 1;
+      const layoutVersionId = randomUUID();
+      await client.query(`INSERT INTO facility.layout_version(id,floor_id,version,change_set_id,created_by,reason,created_at)
+        VALUES($1,$2,$3,$4,$5,'Floor Editor publish',$6)`, [
+        layoutVersionId, draft.scope_floor_id, nextLayoutVersion, changeSetId, actor.sub, publishedAt,
+      ]);
+      await this.applyRoomLayout(client, draft.scope_floor_id, context, rooms, layoutVersionId, publishedAt);
+      await this.facilityEditor.cloneLayoutDatasetSnapshot(
+        client, activeDataset.id, nextDatasetId, publishedAt, changeSetId,
+      );
+      await this.snapshotRoomTiles(client, nextDatasetId, draft.scope_floor_id);
+      await client.query("UPDATE facility.dataset_version SET status='retired' WHERE id=$1", [activeDataset.id]);
+      await client.query("UPDATE facility.dataset_version SET status='published',published_at=$2 WHERE id=$1", [nextDatasetId, publishedAt]);
+      await client.query("UPDATE facility.change_set SET status='published',published_at=$2 WHERE id=$1", [changeSetId, publishedAt]);
+      await client.query(`INSERT INTO facility.outbox_event(event_type,occurred_at,correlation_id,aggregate_id,aggregate_version,schema_version,payload)
+        VALUES('facility.geometry_updated',$1,$2,$3,$4,1,$5::jsonb)`, [
+        publishedAt, randomUUID(), draft.scope_floor_id, nextLayoutVersion,
+        JSON.stringify({ floor_id: draft.scope_floor_id, change_set_id: changeSetId, dataset_version: nextDatasetId, layout_version: nextLayoutVersion }),
+      ]);
+      await this.audit(client, actor.sub, 'layout.publish', draft.scope_floor_id, 'success', {
+        change_set_id: changeSetId, dataset_version: nextDatasetId, layout_version: nextLayoutVersion,
+      });
+      await client.query('COMMIT');
+      return { change_set_id: changeSetId, layout_version: nextLayoutVersion, dataset_version: nextDatasetId, published_at: publishedAt };
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally { client.release(); }
+  }
+
+  private async loadContext(client: Pool | PoolClient, floorId: string): Promise<FloorContext> {
+    const active = await this.activeDataset(client);
+    const floorResult = await client.query<QueryResultRow & {
+      floor_id: string; building_id: string; building_code: string; floor_level: number; floor_name: string;
+      rotation_deg: number; footprint: Record<string, unknown> | null; boundary: Record<string, unknown> | null;
+      floor_inside_footprint: boolean; room_depth_m: number | null; move_axis: 'x' | 'y' | 'both';
+      grid_m: number; snap_threshold_px: number; min_room_gap_m: number; allow_shared_wall: boolean;
+    }>(`
+      SELECT f.id AS floor_id,f.building_id,b.code AS building_code,f.level AS floor_level,f.name AS floor_name,
+        b.rotation_deg,ST_AsGeoJSON(bv.footprint)::jsonb AS footprint,
+        ST_AsGeoJSON(fg.boundary)::jsonb AS boundary,
+        CASE WHEN fg.boundary IS NULL THEN false ELSE ST_Covers(
+          ST_Buffer(ST_Transform(bv.footprint,32648),0.01),
+          ST_SetSRID(ST_Translate(ST_Rotate(ST_SetSRID(fg.boundary,32648),radians(b.rotation_deg)),
+            ST_XMin(ST_Envelope(ST_Transform(bv.footprint,32648))),
+            ST_YMin(ST_Envelope(ST_Transform(bv.footprint,32648)))),32648)
+        ) END AS floor_inside_footprint,
+        COALESCE(fo.room_depth_m,bc.room_depth_m) AS room_depth_m,
+        COALESCE(fo.move_axis,bc.move_axis,'both') AS move_axis,
+        COALESCE(fo.grid_m,bc.grid_m,0.5) AS grid_m,
+        COALESCE(fo.snap_threshold_px,bc.snap_threshold_px,8) AS snap_threshold_px,
+        COALESCE(fo.min_room_gap_m,bc.min_room_gap_m,0) AS min_room_gap_m,
+        COALESCE(fo.allow_shared_wall,bc.allow_shared_wall,true) AS allow_shared_wall
+      FROM facility.floor f
+      JOIN facility.building b ON b.id=f.building_id
+      JOIN facility.building_version bv ON bv.building_id=b.id AND bv.dataset_version_id=$2
+      LEFT JOIN facility.floor_geometry fg ON fg.floor_id=f.id AND fg.valid_to IS NULL
+      LEFT JOIN facility.building_layout_config bc ON bc.building_id=b.id
+      LEFT JOIN facility.floor_layout_override fo ON fo.floor_id=f.id
+      WHERE f.id=$1 AND f.status='active'`, [floorId, active.id]);
+    const floor = floorResult.rows[0];
+    if (!floor) throw new NotFoundException('Active floor or its published building footprint was not found.');
+    const types = await client.query<QueryResultRow & RoomTypeRule & { id: string }>(`
+      SELECT id,code,name,color,fixed_depth,width_resizable,min_width_m,max_width_m,has_capacity
+      FROM facility.room_type ORDER BY sort_order,code`);
+    const roomTypes = new Map(types.rows.map((item) => [item.code, {
+      code: item.code, name: item.name, color: item.color,
+      fixed_depth: item.fixed_depth, width_resizable: item.width_resizable,
+      min_width_m: nullableNumber(item.min_width_m), max_width_m: nullableNumber(item.max_width_m),
+      has_capacity: item.has_capacity,
+    }]));
+    const roomRows = await client.query<QueryResultRow & {
+      id: string; code: string; room_type: string; name: string; capacity: number | null;
+      position_note: string | null; status: string; x: number | null; y: number | null;
+      width_m: number | null; depth_m: number | null;
+      asset_count: number; report_count: number;
+    }>(`
+      SELECT r.id,r.code,rt.code AS room_type,r.name,r.capacity,r.position_note,r.status,
+        g.x,g.y,g.width_m,g.depth_m,
+        (SELECT count(*)::integer FROM facility.asset a WHERE a.room_id=r.id AND a.status<>'archived') AS asset_count,
+        (SELECT count(*)::integer FROM report.room_asset_reference rr WHERE rr.room_id=r.id) AS report_count
+      FROM facility.room r JOIN facility.room_type rt ON rt.id=r.room_type_id
+      LEFT JOIN facility.room_geometry g ON g.room_id=r.id AND g.valid_to IS NULL
+      WHERE r.floor_id=$1 AND r.status<>'archived'
+      ORDER BY r.code`, [floorId]);
+    const version = await client.query<{ version: number }>(
+      'SELECT COALESCE(max(version),0)::integer AS version FROM facility.layout_version WHERE floor_id=$1', [floorId]);
+    return {
+      floor_id: floor.floor_id, building_id: floor.building_id, building_code: floor.building_code,
+      floor_level: Number(floor.floor_level), floor_name: floor.floor_name, rotation_deg: Number(floor.rotation_deg),
+      footprint: floor.footprint, boundary: polygonBoundary(floor.boundary),
+      floor_inside_footprint: floor.floor_inside_footprint === true,
+      room_depth_m: nullableNumber(floor.room_depth_m), move_axis: floor.move_axis,
+      grid_m: Number(floor.grid_m), snap_threshold_px: Number(floor.snap_threshold_px),
+      min_room_gap_m: Number(floor.min_room_gap_m), allow_shared_wall: floor.allow_shared_wall,
+      room_types: roomTypes,
+      rooms: roomRows.rows.map((room) => ({
+        room_id: room.id, code: room.code, room_type: room.room_type, name: room.name,
+        capacity: room.capacity == null ? null : Number(room.capacity), position_note: room.position_note,
+        asset_count: Number(room.asset_count ?? 0), report_count: Number(room.report_count ?? 0),
+        state: room.x == null || room.y == null || room.width_m == null || room.depth_m == null ? 'unplaced' : 'placed',
+        is_new: false,
+        x: nullableNumber(room.x), y: nullableNumber(room.y),
+        width_m: nullableNumber(room.width_m), depth_m: nullableNumber(room.depth_m),
+      })),
+      layout_version: Number(version.rows[0]?.version ?? 0), dataset_version_id: active.id,
+    };
+  }
+
+  private async validateSnapshot(
+    client: Pool | PoolClient,
+    floorId: string,
+    rooms: LayoutRoomInput[],
+    context?: FloorContext,
+  ): Promise<RuleIssue[]> {
+    const floor = context ?? await this.loadContext(client, floorId);
+    const issues: RuleIssue[] = [];
+    if (!floor.boundary) issues.push({ rule: 'R1', code: 'FLOOR_BOUNDARY_MISSING', message: 'This floor has no local-metre boundary.' });
+    if (!floor.floor_inside_footprint) issues.push({ rule: 'R11', code: 'FLOOR_OUTSIDE_BUILDING', message: 'The floor boundary is outside the published building footprint.' });
+
+    const activeRooms = rooms.filter((room) => room.state !== 'deleted');
+    const seenIds = new Set<string>();
+    const seenCodes = new Set<string>();
+    for (const room of activeRooms) {
+      if (seenIds.has(room.room_id)) issues.push(issue('R13', 'DUPLICATE_ROOM_ID', 'A room appears more than once in this draft.', room));
+      seenIds.add(room.room_id);
+      const codeKey = room.code.trim().toLocaleUpperCase('en');
+      if (seenCodes.has(codeKey)) issues.push(issue('R13', 'DUPLICATE_ROOM_CODE', `Room code ${room.code} appears more than once on this floor.`, room));
+      seenCodes.add(codeKey);
+    }
+    const suppliedIds = new Set(rooms.map((room) => room.room_id));
+    for (const current of floor.rooms) {
+      if (!suppliedIds.has(current.room_id)) {
+        issues.push({ rule: 'R14', code: 'ROOM_MISSING_FROM_SNAPSHOT', message: `Room ${current.code} must remain in the full layout snapshot or be explicitly archived.`, room_id: current.room_id, room_code: current.code });
+      }
+    }
+    const ids = activeRooms.filter((room) => !room.is_new).map((room) => room.room_id);
+    const codes = [...seenCodes];
+    if (codes.length) {
+      const conflicts = await client.query<{ id: string; code: string }>(`
+        SELECT id,code FROM facility.room WHERE building_id=$1 AND status<>'archived'
+          AND upper(code)=ANY($2::text[]) AND NOT (id=ANY($3::uuid[]))`, [
+        floor.building_id, codes, ids,
+      ]);
+      for (const duplicate of conflicts.rows) {
+        issues.push({ rule: 'R13', code: 'ROOM_CODE_EXISTS_IN_BUILDING', message: `Room code ${duplicate.code} is already used in ${floor.building_code}.` });
+      }
+    }
+
+    const placed = activeRooms.filter((room) => room.state === 'placed');
+    const boundary = floor.boundary ?? [];
+    for (const room of placed) {
+      const type = floor.room_types.get(room.room_type);
+      if (!type) {
+        issues.push(issue('ROOM_TYPE', 'ROOM_TYPE_NOT_FOUND', `Room type ${room.room_type} does not exist.`, room));
+        continue;
+      }
+      const rect = roomRect(room);
+      if (!rect) {
+        issues.push(issue('R1', 'ROOM_GEOMETRY_INVALID', 'A placed room needs finite x, y, width and depth values greater than zero.', room));
+        continue;
+      }
+      if (floor.boundary && !rectWithinPolygon(rect, floor.boundary, 0.01)) {
+        issues.push(issue('R1', 'ROOM_OUTSIDE_FLOOR', 'The room polygon must remain inside the floor boundary within 1 cm.', room));
+      }
+      if (type.fixed_depth) {
+        if (floor.room_depth_m == null) {
+          issues.push(issue('R2', 'ROOM_DEPTH_NOT_CONFIGURED', 'Set a measured room_depth_m before placing this fixed-depth room type.', room));
+        } else if (Math.abs(rect.height - floor.room_depth_m) > 0.001) {
+          issues.push(issue('R2', 'ROOM_DEPTH_FIXED', `Depth must equal the configured ${floor.room_depth_m} m.`, room));
+        }
+      }
+
+      const previous = floor.rooms.find((item) => item.room_id === room.room_id && item.state === 'placed');
+      if (previous && previous.x != null && previous.y != null) {
+        const dx = Math.abs(rect.x - previous.x);
+        const dy = Math.abs(rect.y - previous.y);
+        if ((floor.move_axis === 'x' && dy > 0.001) || (floor.move_axis === 'y' && dx > 0.001)) {
+          issues.push(issue('R3', 'ROOM_MOVE_AXIS', `Movement is restricted to the ${floor.move_axis} axis.`, room));
+        }
+        if (previous.width_m != null && Math.abs(rect.width - previous.width_m) > 0.001) {
+          if (!type.width_resizable) {
+            issues.push(issue('R4', 'ROOM_WIDTH_LOCKED', 'This room type does not allow width changes.', room));
+          } else if (type.min_width_m == null || type.max_width_m == null) {
+            issues.push(issue('R4', 'ROOM_WIDTH_LIMITS_MISSING', 'Set min_width_m and max_width_m before resizing this room type.', room));
+          } else {
+            try {
+              const adjusted = resizeRoomWidth(rect.width, previous.width_m, type.min_width_m, type.max_width_m, floor.grid_m, true);
+              if (Math.abs(adjusted.value - rect.width) > 0.001) {
+                issues.push(issue('R4', 'ROOM_WIDTH_RANGE', `Width must be between ${type.min_width_m} m and ${type.max_width_m} m on the ${floor.grid_m} m grid.`, room));
+              }
+            } catch {
+              issues.push(issue('R4', 'ROOM_WIDTH_RANGE', 'No permitted grid-aligned width fits the configured limits.', room));
+            }
+          }
+        }
+      } else if (type.width_resizable && type.min_width_m != null && type.max_width_m != null) {
+        try {
+          const adjusted = resizeRoomWidth(rect.width, rect.width, type.min_width_m, type.max_width_m, floor.grid_m, true);
+          if (Math.abs(adjusted.value - rect.width) > 0.001) {
+            issues.push(issue('R4', 'ROOM_WIDTH_RANGE', `Width must be between ${type.min_width_m} m and ${type.max_width_m} m on the ${floor.grid_m} m grid.`, room));
+          }
+        } catch {
+          issues.push(issue('R4', 'ROOM_WIDTH_RANGE', 'No permitted grid-aligned width fits the configured limits.', room));
+        }
+      }
+    }
+
+    for (const room of placed) {
+      const candidate = roomRect(room);
+      if (!candidate) continue;
+      const others = placed.filter((other) => other.room_id !== room.room_id).map(roomRect).filter((value): value is Rect => value !== null);
+      if (roomOverlaps(candidate, others, floor.allow_shared_wall).length
+        || (floor.min_room_gap_m > 0 && others.some((other) => rectGap(candidate, other) + 0.0001 < floor.min_room_gap_m))) {
+        issues.push(issue('R5', 'ROOMS_OVERLAP', 'This room overlaps another room on the same floor.', room));
+      }
+      const edgesX = [...boundary.map((point) => point.x), ...placed.filter((other) => other.room_id !== room.room_id)
+        .flatMap((other) => { const rect = roomRect(other); return rect ? [rect.x, rect.x + rect.width] : []; })];
+      const edgesY = [...boundary.map((point) => point.y), ...placed.filter((other) => other.room_id !== room.room_id)
+        .flatMap((other) => { const rect = roomRect(other); return rect ? [rect.y, rect.y + rect.height] : []; })];
+      if (!room.snap_disabled && (!isGridOrEdgeAligned(candidate.x, floor.grid_m, edgesX)
+        || !isGridOrEdgeAligned(candidate.y, floor.grid_m, edgesY)
+        || !isGridOrEdgeAligned(candidate.x + candidate.width, floor.grid_m, edgesX)
+        || !isGridOrEdgeAligned(candidate.y + candidate.height, floor.grid_m, edgesY))) {
+        issues.push(issue('R6', 'ROOM_SNAP_ALIGNMENT', `Room edges must snap to the ${floor.grid_m} m grid or a nearby room/floor edge.`, room));
+      }
+    }
+    const deletedRooms = rooms.filter((room) => room.state === 'deleted' && !room.confirm_delete);
+    for (const room of deletedRooms) {
+      const related = await client.query<{ asset_count: number; report_count: number }>(`
+        SELECT (SELECT count(*)::integer FROM facility.asset WHERE room_id=$1 AND status<>'archived') AS asset_count,
+          (SELECT count(*)::integer FROM report.room_asset_reference WHERE room_id=$1) AS report_count`, [room.room_id]);
+      const row = related.rows[0];
+      if (Number(row?.asset_count ?? 0) || Number(row?.report_count ?? 0)) {
+        issues.push({ rule: 'R14', code: 'ROOM_DELETE_CONFIRMATION_REQUIRED', message: `Archiving ${room.code} affects ${Number(row?.asset_count ?? 0)} assets and ${Number(row?.report_count ?? 0)} report references. Confirm the listed impact.`, room_id: room.room_id, room_code: room.code });
+      }
+    }
+    return deduplicateIssues(issues);
+  }
+
+  private async applyRoomLayout(
+    client: PoolClient,
+    floorId: string,
+    context: FloorContext,
+    rooms: LayoutRoomInput[],
+    layoutVersionId: string,
+    at: Date,
+  ) {
+    await client.query(`UPDATE facility.room_geometry SET valid_to=$2
+      WHERE room_id IN (SELECT id FROM facility.room WHERE floor_id=$1) AND valid_to IS NULL`, [floorId, at]);
+    for (const room of rooms) {
+      if (!isUuid(room.room_id)) throw new BadRequestException('Every room_id must be a UUID.');
+      if (room.state === 'deleted') {
+        if (room.confirm_delete) {
+          await client.query("UPDATE facility.asset SET status='archived' WHERE room_id=$1 AND status<>'archived'", [room.room_id]);
+        }
+        await client.query("UPDATE facility.room SET status='archived' WHERE id=$1 AND floor_id=$2", [room.room_id, floorId]);
+        continue;
+      }
+      const type = context.room_types.get(room.room_type);
+      if (!type) throw new BadRequestException(`Unknown room type '${room.room_type}'.`);
+      const roomType = await client.query<{ id: string }>('SELECT id FROM facility.room_type WHERE code=$1', [room.room_type]);
+      if (!roomType.rowCount) throw new BadRequestException(`Unknown room type '${room.room_type}'.`);
+      const status = room.state === 'placed' ? 'active' : 'unplaced';
+      if (room.is_new) {
+        await client.query(`INSERT INTO facility.room(id,building_id,floor_id,code,room_type_id,name,capacity,position_note,status,source_ref)
+          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,'floor-editor')`, [
+          room.room_id, context.building_id, floorId, room.code.trim(), roomType.rows[0]!.id,
+          room.name.trim(), room.capacity, room.position_note, status,
+        ]);
+      } else {
+        const updated = await client.query(`UPDATE facility.room SET code=$3,room_type_id=$4,name=$5,
+          capacity=$6,position_note=$7,status=$8 WHERE id=$1 AND floor_id=$2 RETURNING id`, [
+          room.room_id, floorId, room.code.trim(), roomType.rows[0]!.id,
+          room.name.trim(), room.capacity, room.position_note, status,
+        ]);
+        if (!updated.rowCount) throw new ConflictException({ code: 'ROOM_SCOPE_CHANGED', room_id: room.room_id, message: 'A room in this draft no longer belongs to this floor.' });
+      }
+      if (room.state !== 'placed') continue;
+      const rect = roomRect(room);
+      if (!rect) throw new BadRequestException('Placed rooms require a valid local rectangle.');
+      await client.query(`
+        INSERT INTO facility.room_geometry(
+          room_id,geom_local,geom_4326,x,y,width_m,depth_m,layout_version_id,valid_from,is_synthetic
+        )
+        SELECT $1,local.geom,world.geom_4326,$2,$3,$4,$5,$6,$7,fg.is_synthetic
+        FROM facility.building_version bv
+        JOIN facility.building b ON b.id=bv.building_id
+        JOIN facility.floor_geometry fg ON fg.floor_id=$8 AND fg.valid_to IS NULL
+        CROSS JOIN LATERAL (SELECT ST_MakeEnvelope(
+          $2::double precision,$3::double precision,
+          $2::double precision+$4::double precision,$3::double precision+$5::double precision,0
+        ) AS geom) local
+        CROSS JOIN LATERAL (SELECT ST_Transform(ST_SetSRID(ST_Translate(
+          ST_Rotate(local.geom,radians(b.rotation_deg)),
+          ST_XMin(ST_Envelope(ST_Transform(bv.footprint,32648))),
+          ST_YMin(ST_Envelope(ST_Transform(bv.footprint,32648)))),32648),4326) AS geom_4326) world
+        WHERE bv.building_id=$9 AND bv.dataset_version_id=$10`, [
+        room.room_id, rect.x, rect.y, rect.width, rect.height, layoutVersionId, at,
+        floorId, context.building_id, context.dataset_version_id,
+      ]);
+    }
+  }
+
+  private async snapshotRoomTiles(client: PoolClient, datasetId: string, _floorId: string) {
+    await client.query(`DELETE FROM facility.room_geometry_snapshot s WHERE s.dataset_version_id=$1
+      AND NOT EXISTS (
+        SELECT 1 FROM facility.room_geometry g JOIN facility.room r ON r.id=g.room_id
+        WHERE g.room_id=s.room_id AND g.valid_to IS NULL AND g.geom_4326 IS NOT NULL AND r.status='active'
+      )`, [datasetId]);
+    await client.query(`INSERT INTO facility.room_geometry_snapshot(
+      room_id,dataset_version_id,floor_id,building_id,layout_version_id,room_code,room_name,
+      room_type_code,room_type_color,capacity,position_note,room_status,x,y,width_m,depth_m,
+      geom_local,geom_4326,is_synthetic
+    )
+    SELECT r.id,$1,r.floor_id,r.building_id,g.layout_version_id,r.code,r.name,rt.code,rt.color,
+      r.capacity,r.position_note,r.status,g.x,g.y,g.width_m,g.depth_m,g.geom_local,g.geom_4326,g.is_synthetic
+    FROM facility.room_geometry g
+    JOIN facility.room r ON r.id=g.room_id AND r.status='active'
+    JOIN facility.room_type rt ON rt.id=r.room_type_id
+    WHERE g.valid_to IS NULL AND g.geom_4326 IS NOT NULL
+    ON CONFLICT(room_id,dataset_version_id) DO UPDATE SET
+      floor_id=EXCLUDED.floor_id,building_id=EXCLUDED.building_id,layout_version_id=EXCLUDED.layout_version_id,
+      room_code=EXCLUDED.room_code,room_name=EXCLUDED.room_name,room_type_code=EXCLUDED.room_type_code,
+      room_type_color=EXCLUDED.room_type_color,capacity=EXCLUDED.capacity,position_note=EXCLUDED.position_note,
+      room_status=EXCLUDED.room_status,x=EXCLUDED.x,y=EXCLUDED.y,width_m=EXCLUDED.width_m,
+      depth_m=EXCLUDED.depth_m,geom_local=EXCLUDED.geom_local,geom_4326=EXCLUDED.geom_4326,is_synthetic=EXCLUDED.is_synthetic`, [datasetId]);
+  }
+
+  private async activeDataset(client: Pool | PoolClient = this.db, lock = false) {
+    const result = await client.query<{ id: string; version: string }>(
+      `SELECT id,version FROM facility.dataset_version WHERE status='published' LIMIT 1${lock ? ' FOR UPDATE' : ''}`,
+    );
+    if (!result.rowCount) throw new ConflictException({ code: 'DATASET_UNAVAILABLE', message: 'There is no published dataset.' });
+    return result.rows[0]!;
+  }
+
+  private async audit(client: PoolClient, actor: string, action: string, targetId: string,
+    result: 'success' | 'rejected' | 'failed', details: Record<string, unknown>) {
+    await client.query(`INSERT INTO facility.audit_log(actor,action,target_type,target_id,correlation_id,result,details)
+      VALUES($1,$2,'floor_layout',$3,$4,$5,$6::jsonb)`, [actor, action, targetId, randomUUID(), result, JSON.stringify(details)]);
+  }
+}
+
+function validatePayload(body: FloorLayoutPayload) {
+  if (!body || !Number.isInteger(body.expected_version) || body.expected_version < 0) {
+    throw new BadRequestException('expected_version must be a non-negative integer.');
+  }
+  if (!Array.isArray(body.rooms) || body.rooms.length > 500) throw new BadRequestException('rooms must be an array with at most 500 entries.');
+  for (const room of body.rooms) {
+    if (!room || !isUuid(room.room_id)) throw new BadRequestException('Every room needs a UUID room_id.');
+    if (typeof room.code !== 'string' || !room.code.trim() || room.code.length > 80) throw new BadRequestException('Every room needs a code of 1 to 80 characters.');
+    if (typeof room.room_type !== 'string' || !room.room_type.trim()) throw new BadRequestException(`Room ${room.code} needs a room_type.`);
+    if (typeof room.name !== 'string' || !room.name.trim() || room.name.length > 200) throw new BadRequestException(`Room ${room.code} needs a name of 1 to 200 characters.`);
+    if (!['placed', 'unplaced', 'deleted'].includes(room.state)) throw new BadRequestException(`Room ${room.code} has an invalid state.`);
+    if (room.capacity != null && (!Number.isInteger(room.capacity) || room.capacity < 0)) throw new BadRequestException(`Room ${room.code} has an invalid capacity.`);
+    if (room.state === 'placed' && !roomRect(room)) throw new BadRequestException(`Placed room ${room.code} needs a valid local rectangle.`);
+  }
+}
+
+function validateBuildingConfig(body: BuildingLayoutConfigPayload) {
+  if (!body || !['x', 'y', 'both'].includes(body.move_axis)) throw new BadRequestException('move_axis must be x, y, or both.');
+  if (body.room_depth_m !== null && (!Number.isFinite(body.room_depth_m) || body.room_depth_m <= 0 || body.room_depth_m > 100)) {
+    throw new BadRequestException('room_depth_m must be null or a positive measurement up to 100 m.');
+  }
+  if (!Number.isFinite(body.grid_m) || body.grid_m <= 0 || body.grid_m > 10) throw new BadRequestException('grid_m must be greater than 0 and at most 10 m.');
+  if (!Number.isFinite(body.snap_threshold_px) || body.snap_threshold_px < 0 || body.snap_threshold_px > 50) throw new BadRequestException('snap_threshold_px must be between 0 and 50 px.');
+  if (!Number.isFinite(body.min_room_gap_m) || body.min_room_gap_m < 0 || body.min_room_gap_m > 100) throw new BadRequestException('min_room_gap_m must be between 0 and 100 m.');
+  if (typeof body.allow_shared_wall !== 'boolean') throw new BadRequestException('allow_shared_wall must be boolean.');
+}
+
+function roomRect(room: LayoutRoomInput): Rect | null {
+  const values = [room.x, room.y, room.width_m, room.depth_m];
+  if (values.some((value) => value == null || !Number.isFinite(value))) return null;
+  const [x, y, width, height] = values as number[];
+  if (width <= 0 || height <= 0) return null;
+  return { x, y, width, height };
+}
+
+function rectGap(a: Rect, b: Rect): number {
+  const dx = Math.max(0, Math.max(a.x - (b.x + b.width), b.x - (a.x + a.width)));
+  const dy = Math.max(0, Math.max(a.y - (b.y + b.height), b.y - (a.y + a.height)));
+  return Math.hypot(dx, dy);
+}
+
+function polygonBoundary(value: unknown): Boundary | null {
+  if (!value || typeof value !== 'object' || !('coordinates' in value)) return null;
+  const geometry = value as { type?: string; coordinates?: unknown };
+  if (geometry.type !== 'Polygon' || !Array.isArray(geometry.coordinates) || !Array.isArray(geometry.coordinates[0])) return null;
+  const points: Point[] = [];
+  for (const point of geometry.coordinates[0]) {
+    if (!Array.isArray(point) || typeof point[0] !== 'number' || typeof point[1] !== 'number') return null;
+    points.push({ x: point[0], y: point[1] });
+  }
+  return points.length >= 4 ? points : null;
+}
+
+function nullableNumber(value: unknown): number | null {
+  if (value == null) return null;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function issue(rule: string, code: string, message: string, room: LayoutRoomInput): RuleIssue {
+  return { rule, code, message, room_id: room.room_id, room_code: room.code };
+}
+
+function deduplicateIssues(issues: RuleIssue[]): RuleIssue[] {
+  const unique = new Map(issues.map((entry) => [`${entry.code}:${entry.room_id ?? ''}:${entry.message}`, entry]));
+  return [...unique.values()];
+}
+
+function assertExpectedVersion(expected: number, current: number) {
+  if (!Number.isInteger(expected) || expected < 0) throw new BadRequestException('expected_version must be a non-negative integer.');
+  if (expected !== current) {
+    throw new ConflictException({ code: 'LAYOUT_VERSION_CONFLICT', expected_version: expected, current_version: current, message: 'The floor layout changed. Reload and compare before saving.' });
+  }
+}
+
+function requirePermission(actor: EditorActor, permission: string) {
+  if (!actor.permissions.includes(permission)) throw new ForbiddenException({ code: 'EDITOR_PERMISSION_REQUIRED', message: `Missing permission: ${permission}` });
+}
+
+function isUuid(value: string): boolean {
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
+}
+
+function assertUuid(value: string, name: string) {
+  if (!isUuid(value)) throw new BadRequestException(`${name} must be a UUID.`);
+}
+

@@ -8,13 +8,16 @@ import { FacilityEditorService } from './facility-editor.service.js';
 import { MapConfigAliasController } from './map-config-alias.controller.js';
 import { RoomImportController } from './room-import.controller.js';
 import { RoomImportService } from './room-import.service.js';
+import { FloorLayoutController } from './floor-layout.controller.js';
+import { FloorLayoutService } from './floor-layout.service.js';
 
 @Module({
-  controllers: [FacilityMapController, FacilityEditorController, MapConfigAliasController, RoomImportController],
+  controllers: [FacilityMapController, FacilityEditorController, MapConfigAliasController, RoomImportController, FloorLayoutController],
   providers: [
     FacilityMapService,
     FacilityEditorService,
     RoomImportService,
+    FloorLayoutService,
     EditorAuthGuard,
     { provide: FACILITY_DB, useFactory: createFacilityPool },
   ],

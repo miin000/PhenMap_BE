@@ -24,6 +24,7 @@ WORKDIR /workspace/api
 ENV NODE_ENV=production PORT=3001
 COPY --from=production-dependencies /workspace/api/node_modules ./node_modules
 COPY --from=build /workspace/api/dist ./dist
+COPY --from=build /workspace/packages/layout-rules /workspace/packages/layout-rules
 COPY --from=build /workspace/api/db ./db
 COPY --from=build /workspace/api/scripts ./scripts
 COPY api/package.json ./package.json

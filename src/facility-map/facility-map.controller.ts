@@ -46,7 +46,7 @@ export class FacilityMapController {
 
   @Get('tiles/:layer/:datasetVersion/:z/:x/:y.pbf')
   @ApiOperation({ summary: 'Get a public, version-pinned PostGIS vector tile' })
-  @ApiParam({ name: 'layer', enum: ['buildings', 'floors', 'spaces', 'parking_lots', 'gates'] })
+  @ApiParam({ name: 'layer', enum: ['buildings', 'floors', 'spaces', 'parking_lots', 'gates', 'rooms'] })
   @ApiParam({ name: 'datasetVersion', format: 'uuid' })
   @ApiParam({ name: 'z', schema: { type: 'integer', minimum: 0, maximum: 22 } })
   @ApiParam({ name: 'x', schema: { type: 'integer', minimum: 0 } })

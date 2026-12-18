@@ -217,6 +217,11 @@ export class FacilityEditorService {
     }
   }
 
+  /** Reuse the dataset versioning path for a room-layout publish. */
+  async cloneLayoutDatasetSnapshot(client: PoolClient, oldId: string, newId: string, at: Date, changeSetId: string) {
+    await this.clonePublishedSnapshot(client, oldId, newId, at, changeSetId, 'floor', undefined, 'update', {});
+  }
+
   private async effectiveFootprint(client: PoolClient, datasetId: string, buildingId: string | undefined, data: Record<string, unknown>) {
     const supplied = data.footprint;
     if (supplied) {
@@ -417,6 +422,17 @@ export class FacilityEditorService {
       await client.query(`INSERT INTO facility.${table} (${columns}) SELECT ${select} FROM facility.${table} WHERE dataset_version_id=$1 AND valid_to=$4`,
         [oldId, newId, changeSetId, at]);
     }
+    await client.query(`
+      INSERT INTO facility.room_geometry_snapshot (
+        room_id,dataset_version_id,floor_id,building_id,layout_version_id,room_code,room_name,
+        room_type_code,room_type_color,capacity,position_note,room_status,x,y,width_m,depth_m,
+        geom_local,geom_4326,is_synthetic
+      )
+      SELECT room_id,$2,floor_id,building_id,layout_version_id,room_code,room_name,
+        room_type_code,room_type_color,capacity,position_note,room_status,x,y,width_m,depth_m,
+        geom_local,geom_4326,is_synthetic
+      FROM facility.room_geometry_snapshot WHERE dataset_version_id=$1
+      ON CONFLICT(room_id,dataset_version_id) DO NOTHING`, [oldId, newId]);
     await client.query(`
       INSERT INTO facility.outbox_event (event_type,occurred_at,correlation_id,aggregate_id,aggregate_version,schema_version,payload)
       VALUES ('facility.dataset.published',$1,$2,$3,1,1,$4::jsonb)`,

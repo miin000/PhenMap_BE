@@ -76,6 +76,17 @@ const MVT_QUERIES: Record<string, string> = {
       WHERE v.dataset_version_id=$2 AND ST_Intersects(ST_Transform(v.geom,3857),bounds.geom)
     ) SELECT COALESCE(ST_AsMVT(mvt_rows,$1,4096,'geom'), '\\x'::bytea) AS tile
       FROM mvt_rows WHERE geom IS NOT NULL`,
+  rooms: `
+    WITH bounds AS (SELECT ST_TileEnvelope($3,$4,$5) AS geom), mvt_rows AS (
+      SELECT s.room_id::text AS id,s.room_code AS code,s.room_name AS name,s.room_type_code AS room_type,
+        s.room_type_color AS room_color,s.capacity,s.room_status AS status,s.floor_id::text AS floor_id,
+        s.building_id::text AS building_id,f.level AS floor_number,s.is_synthetic,s.position_note,
+        ST_AsMVTGeom(ST_Transform(s.geom_4326,3857),bounds.geom,4096,64,true) AS geom
+      FROM facility.room_geometry_snapshot s JOIN facility.floor f ON f.id=s.floor_id CROSS JOIN bounds
+      WHERE s.dataset_version_id=$2 AND s.room_status='active'
+        AND ST_Intersects(ST_Transform(s.geom_4326,3857),bounds.geom)
+    ) SELECT COALESCE(ST_AsMVT(mvt_rows,$1,4096,'geom'), '\\x'::bytea) AS tile
+      FROM mvt_rows WHERE geom IS NOT NULL`,
 };
 
 const TILE_LAYERS = [
@@ -84,6 +95,7 @@ const TILE_LAYERS = [
   { id: 'spaces', label: 'Không gian', geometry_type: 'MultiPolygon', view: 'tile_spaces' },
   { id: 'parking_lots', label: 'Bãi đỗ xe', geometry_type: 'MultiPolygon', view: 'tile_parking_lots' },
   { id: 'gates', label: 'Cổng', geometry_type: 'Point', view: 'tile_gates' },
+  { id: 'rooms', label: 'Phòng', geometry_type: 'Polygon', view: 'room_geometry_snapshot' },
 ] as const;
 
 @Injectable()
@@ -144,6 +156,10 @@ export class FacilityMapService implements OnModuleDestroy {
           UNION ALL SELECT 'spaces', count(*)::integer, min(floor_number), max(floor_number), coalesce(bool_or(is_synthetic),false) FROM facility.tile_spaces
           UNION ALL SELECT 'parking_lots', count(*)::integer, NULL::integer, NULL::integer, coalesce(bool_or(is_synthetic),false) FROM facility.tile_parking_lots_current
           UNION ALL SELECT 'gates', count(*)::integer, NULL::integer, NULL::integer, coalesce(bool_or(is_synthetic),false) FROM facility.tile_gates_current
+          UNION ALL SELECT 'rooms', count(*)::integer, min(f.level), max(f.level), coalesce(bool_or(s.is_synthetic),false)
+            FROM facility.room_geometry_snapshot s JOIN facility.floor f ON f.id=s.floor_id
+            JOIN facility.dataset_version d ON d.id=s.dataset_version_id AND d.status='published'
+            WHERE s.room_status='active'
         ) counts`, []);
       const byId = new Map(counts.rows.map((row) => [row.id, row]));
       const tileApi = (process.env.MAP_TILE_API_PUBLIC_URL ?? 'http://localhost:3001/api/v1').replace(/\/$/, '');
@@ -240,7 +256,8 @@ export class FacilityMapService implements OnModuleDestroy {
     if (bbox) { values.push(...bbox); const n = values.length - 3; conditions.push(`ST_Intersects(v.footprint, ST_MakeEnvelope($${n},$${n + 1},$${n + 2},$${n + 3},4326))`); }
     const where = conditions.join(' AND ');
     try {
-      const count = await this.db.query<{ total: number }>(`SELECT count(*)::integer total FROM facility.building_version v WHERE ${where}`, values);
+      const count = await this.db.query<{ total: number }>(`SELECT count(*)::integer total
+        FROM facility.building_version v JOIN facility.building e ON e.id=v.building_id WHERE ${where}`, values);
       const pageValues = [...values, limit + 1];
       const pageConditions = [...conditions];
       if (after) { pageValues.push(after); pageConditions.push(`e.id > $${pageValues.length}`); }

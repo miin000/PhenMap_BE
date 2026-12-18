@@ -157,6 +157,18 @@ async function seedSpatialFeatures(client, datasetId) {
 
   const buildingVersions = new Map();
   for (const feature of campusData.features.filter((item) => item.properties.kind === 'building')) {
+    // The editor seed uses a synthetic 40 x 30 m floor boundary. Give the
+    // placeholder footprint a little margin around it so the server-side R11
+    // containment check is meaningful from the first local run. This is not a
+    // surveyed building size; the whole seed must still be replaced by QGIS.
+    const footprintResult = await client.query(`
+      WITH anchor AS (
+        SELECT ST_Centroid(ST_Transform(ST_SetSRID(ST_GeomFromGeoJSON($1),4326),32648)) AS point
+      )
+      SELECT ST_AsGeoJSON(ST_Multi(ST_Transform(ST_MakeEnvelope(
+        ST_X(point)-21,ST_Y(point)-16,ST_X(point)+21,ST_Y(point)+16,32648
+      ),4326))) AS footprint FROM anchor`, [JSON.stringify(feature.geometry)]);
+    const footprint = JSON.parse(footprintResult.rows[0].footprint);
     const buildingResult = await client.query(`
       INSERT INTO facility.building (
         campus_id, uid, source_code, source_fid, code, name, anchor_lng, anchor_lat, rotation_deg, status
@@ -185,8 +197,8 @@ async function seedSpatialFeatures(client, datasetId) {
         quality_flags=EXCLUDED.quality_flags, source_attributes=EXCLUDED.source_attributes,
         is_synthetic=true, is_footprint_only=false
       RETURNING id`, [buildingId, datasetId, feature.properties.name, feature.properties.code,
-        JSON.stringify(feature.geometry), feature.properties.floor_count, JSON.stringify(feature.properties)]);
-    buildingVersions.set(feature.properties.code, { id: buildingId, versionId: versionResult.rows[0].id, geometry: feature.geometry });
+        JSON.stringify(footprint), feature.properties.floor_count, JSON.stringify(feature.properties)]);
+    buildingVersions.set(feature.properties.code, { id: buildingId, versionId: versionResult.rows[0].id, geometry: footprint });
     await client.query(`
       INSERT INTO facility.building_layout_config (
         building_id, room_depth_m, move_axis, grid_m, snap_threshold_px,
