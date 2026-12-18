@@ -1,0 +1,686 @@
+{
+  "openapi": "3.1.0",
+  "paths": {
+    "/v1/map/meta": {
+      "get": {
+        "operationId": "FacilityMapController_getMeta",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "dataset_version",
+                    "published_at",
+                    "campus",
+                    "defaults"
+                  ],
+                  "properties": {
+                    "dataset_version": {
+                      "type": "string",
+                      "format": "uuid"
+                    },
+                    "published_at": {
+                      "type": "string",
+                      "format": "date-time"
+                    },
+                    "campus": {
+                      "type": "object",
+                      "properties": {
+                        "id": {
+                          "type": "string",
+                          "format": "uuid"
+                        },
+                        "bounds": {
+                          "type": "array",
+                          "items": {
+                            "type": "number"
+                          },
+                          "minItems": 4,
+                          "maxItems": 4
+                        },
+                        "center": {
+                          "type": "array",
+                          "items": {
+                            "type": "number"
+                          },
+                          "minItems": 2,
+                          "maxItems": 2
+                        }
+                      }
+                    },
+                    "defaults": {
+                      "type": "object",
+                      "properties": {
+                        "zoom": {
+                          "type": "number"
+                        },
+                        "pitch": {
+                          "type": "number"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "summary": "Metadata and extent of the active published map dataset",
+        "tags": [
+          "Facility Map v1"
+        ]
+      }
+    },
+    "/v1/map/config": {
+      "get": {
+        "operationId": "FacilityMapController_getMapConfig",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "dataset_version",
+                    "tiles",
+                    "tileset25d"
+                  ],
+                  "properties": {
+                    "dataset_version": {
+                      "type": "string",
+                      "format": "uuid"
+                    },
+                    "tiles": {
+                      "type": "object",
+                      "additionalProperties": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      }
+                    },
+                    "tileset25d": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "azimuth_deg",
+                          "elevation_deg",
+                          "resolution_m",
+                          "minzoom",
+                          "maxzoom",
+                          "tile_url"
+                        ],
+                        "properties": {
+                          "azimuth_deg": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": 359
+                          },
+                          "elevation_deg": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 89
+                          },
+                          "resolution_m": {
+                            "type": "number",
+                            "minimum": 0,
+                            "exclusiveMinimum": true
+                          },
+                          "minzoom": {
+                            "type": "integer"
+                          },
+                          "maxzoom": {
+                            "type": "integer"
+                          },
+                          "bounds": {
+                            "type": "array",
+                            "items": {
+                              "type": "number"
+                            },
+                            "minItems": 4,
+                            "maxItems": 4
+                          },
+                          "tile_url": {
+                            "type": "string"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "summary": "Versioned map tile templates and published 2.5D raster views",
+        "tags": [
+          "Facility Map v1"
+        ]
+      }
+    },
+    "/v1/tiles/{layer}/{datasetVersion}/{z}/{x}/{y}.pbf": {
+      "get": {
+        "operationId": "FacilityMapController_getVectorTile",
+        "parameters": [
+          {
+            "name": "layer",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "enum": [
+                "buildings",
+                "floors",
+                "spaces",
+                "parking_lots",
+                "gates"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "name": "datasetVersion",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "name": "z",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 22
+            }
+          },
+          {
+            "name": "x",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "y",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Mapbox Vector Tile protobuf.",
+            "content": {
+              "application/vnd.mapbox-vector-tile": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid tile coordinates or dataset UUID."
+          },
+          "404": {
+            "description": "Layer or dataset version is not public."
+          }
+        },
+        "summary": "Get a public, version-pinned PostGIS vector tile",
+        "tags": [
+          "Facility Map v1"
+        ]
+      }
+    },
+    "/v1/ready": {
+      "get": {
+        "operationId": "FacilityMapController_getReadiness",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "status",
+                    "dataset_published"
+                  ],
+                  "properties": {
+                    "status": {
+                      "type": "string",
+                      "enum": [
+                        "ready"
+                      ]
+                    },
+                    "dataset_published": {
+                      "type": "boolean"
+                    },
+                    "dataset_version": {
+                      "type": "string",
+                      "format": "uuid"
+                    },
+                    "recovered_from_cold_start": {
+                      "type": "boolean"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "summary": "Readiness check for the published facility dataset",
+        "tags": [
+          "Facility Map v1"
+        ]
+      }
+    },
+    "/v1/map/layers": {
+      "get": {
+        "operationId": "FacilityMapController_getLayers",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "required": [
+                      "id",
+                      "label",
+                      "geometry_type",
+                      "feature_count",
+                      "is_synthetic",
+                      "tile_url"
+                    ],
+                    "properties": {
+                      "id": {
+                        "type": "string"
+                      },
+                      "label": {
+                        "type": "string"
+                      },
+                      "geometry_type": {
+                        "type": "string"
+                      },
+                      "feature_count": {
+                        "type": "integer"
+                      },
+                      "is_synthetic": {
+                        "type": "boolean"
+                      },
+                      "min_floor": {
+                        "type": "integer"
+                      },
+                      "max_floor": {
+                        "type": "integer"
+                      },
+                      "tile_url": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "summary": "Layer counts and Martin vector-tile templates",
+        "tags": [
+          "Facility Map v1"
+        ]
+      }
+    },
+    "/v1/buildings": {
+      "get": {
+        "operationId": "FacilityMapController_getBuildings",
+        "parameters": [
+          {
+            "name": "cursor",
+            "required": false,
+            "in": "query",
+            "schema": {}
+          },
+          {
+            "name": "limit",
+            "required": false,
+            "in": "query",
+            "schema": {
+              "type": "number"
+            }
+          },
+          {
+            "name": "bbox",
+            "required": false,
+            "in": "query",
+            "description": "WGS84 west,south,east,north",
+            "schema": {}
+          },
+          {
+            "name": "type",
+            "required": false,
+            "in": "query",
+            "schema": {}
+          },
+          {
+            "name": "q",
+            "required": false,
+            "in": "query",
+            "schema": {}
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FeatureCollectionPageDto"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid bbox, limit, or cursor."
+          }
+        },
+        "summary": "Search and page building GeoJSON features",
+        "tags": [
+          "Facility Map v1"
+        ]
+      }
+    },
+    "/v1/buildings/{buildingId}/floors": {
+      "get": {
+        "operationId": "FacilityMapController_getFloors",
+        "parameters": [
+          {
+            "name": "buildingId",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "id": {
+                        "type": "string",
+                        "format": "uuid"
+                      },
+                      "building_id": {
+                        "type": "string",
+                        "format": "uuid"
+                      },
+                      "floor_number": {
+                        "type": "integer"
+                      },
+                      "elevation_m": {
+                        "type": "number"
+                      },
+                      "space_count": {
+                        "type": "integer"
+                      },
+                      "is_synthetic": {
+                        "type": "boolean"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "buildingId is not a UUID."
+          },
+          "404": {
+            "description": "Building is not in the active dataset."
+          }
+        },
+        "summary": "List stable floors and space counts for a building",
+        "tags": [
+          "Facility Map v1"
+        ]
+      }
+    },
+    "/v1/facilities": {
+      "get": {
+        "operationId": "FacilityMapController_getFacilities",
+        "parameters": [
+          {
+            "name": "cursor",
+            "required": false,
+            "in": "query",
+            "schema": {}
+          },
+          {
+            "name": "limit",
+            "required": false,
+            "in": "query",
+            "schema": {
+              "type": "number"
+            }
+          },
+          {
+            "name": "bbox",
+            "required": false,
+            "in": "query",
+            "description": "WGS84 west,south,east,north",
+            "schema": {}
+          },
+          {
+            "name": "q",
+            "required": false,
+            "in": "query",
+            "schema": {}
+          },
+          {
+            "name": "floor",
+            "required": false,
+            "in": "query",
+            "schema": {
+              "type": "number"
+            }
+          },
+          {
+            "name": "building_id",
+            "required": false,
+            "in": "query",
+            "schema": {
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "type",
+            "required": false,
+            "in": "query",
+            "schema": {
+              "enum": [
+                "space",
+                "parking_lot",
+                "gate"
+              ],
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FeatureCollectionPageDto"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid filters, bbox, limit, or cursor."
+          }
+        },
+        "summary": "Search spaces, parking lots, and gates as GeoJSON features",
+        "tags": [
+          "Facility Map v1"
+        ]
+      }
+    },
+    "/v1/facilities/{facilityId}": {
+      "get": {
+        "operationId": "FacilityMapController_getFacility",
+        "parameters": [
+          {
+            "name": "facilityId",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GeoJsonFeatureDto"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "facilityId is not a UUID."
+          },
+          "404": {
+            "description": "Feature is not in the active dataset."
+          }
+        },
+        "summary": "Get one facility or building GeoJSON feature by stable ID",
+        "tags": [
+          "Facility Map v1"
+        ]
+      }
+    }
+  },
+  "info": {
+    "title": "PhenMap Facility API",
+    "description": "Campus, building, floor, and facility map API.",
+    "version": "1.0.0",
+    "contact": {}
+  },
+  "tags": [],
+  "servers": [
+    {
+      "url": "/api"
+    }
+  ],
+  "components": {
+    "schemas": {
+      "GeoJsonFeatureDto": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": [
+              "Feature"
+            ]
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "geometry": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "additionalProperties": true
+          },
+          "properties": {
+            "type": "object",
+            "additionalProperties": true
+          }
+        },
+        "required": [
+          "type",
+          "id",
+          "geometry",
+          "properties"
+        ]
+      },
+      "FeatureCollectionPageDto": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": [
+              "FeatureCollection"
+            ]
+          },
+          "features": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GeoJsonFeatureDto"
+            }
+          },
+          "pagination": {
+            "type": "object",
+            "properties": {
+              "limit": {
+                "type": "integer"
+              },
+              "total": {
+                "type": "integer"
+              },
+              "next_cursor": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            }
+          }
+        },
+        "required": [
+          "type",
+          "features",
+          "pagination"
+        ]
+      }
+    }
+  }
+}

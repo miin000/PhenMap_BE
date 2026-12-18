@@ -1,0 +1,20 @@
+DROP VIEW IF EXISTS facility.tile_gates;
+DROP VIEW IF EXISTS facility.tile_parking_lots;
+DROP VIEW IF EXISTS facility.tile_spaces;
+DROP VIEW IF EXISTS facility.tile_floors;
+DROP VIEW IF EXISTS facility.tile_buildings;
+
+DROP TABLE IF EXISTS facility.gate_version;
+DROP TABLE IF EXISTS facility.gate;
+DROP TABLE IF EXISTS facility.parking_lot_version;
+DROP TABLE IF EXISTS facility.parking_lot;
+DROP TABLE IF EXISTS facility.space_version;
+DROP TABLE IF EXISTS facility.space;
+DROP TABLE IF EXISTS facility.floor_version;
+DROP TABLE IF EXISTS facility.floor;
+DROP TABLE IF EXISTS facility.building_version;
+DROP TABLE IF EXISTS facility.building;
+DROP TABLE IF EXISTS facility.campus_version;
+DROP TABLE IF EXISTS facility.campus;
+DROP TABLE IF EXISTS facility.change_set;
+DROP TABLE IF EXISTS facility.dataset_version;

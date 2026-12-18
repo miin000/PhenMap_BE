@@ -1,0 +1,6 @@
+fid,building_uid,floor_no,base_height,top_height,footprint_uid
+floor-a9-1,fixture-building-a9,1,0,3,
+floor-a9-2,fixture-building-a9,2,3,6,
+floor-a10-1,fixture-building-a10,1,0,3,
+floor-d6-1,fixture-building-d6-old,1,0,4,
+floor-d5-1,fixture-building-d5,1,0,5,

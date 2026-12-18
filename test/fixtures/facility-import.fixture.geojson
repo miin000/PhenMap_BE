@@ -1,0 +1,53 @@
+{
+  "type": "FeatureCollection",
+  "features": [
+    {
+      "type": "Feature",
+      "id": 1,
+      "geometry": { "type": "Polygon", "coordinates": [[[105.74, 20.95], [105.76, 20.95], [105.76, 20.97], [105.74, 20.97], [105.74, 20.95]]] },
+      "properties": { "_layer": "campus_boundary", "name": "Fixture Campus" }
+    },
+    {
+      "type": "Feature",
+      "id": 13,
+      "geometry": { "type": "Polygon", "coordinates": [[[105.746, 20.960], [105.7463, 20.960], [105.7463, 20.9603], [105.746, 20.9603], [105.746, 20.960]]] },
+      "properties": { "_layer": "buildings", "uid": "fixture-building-a9", "code": "A9", "name": "A9", "type": "cong_vu", "status": "active", "num_floors": 30, "floor_height": 3, "height": 100 }
+    },
+    {
+      "type": "Feature",
+      "id": 14,
+      "geometry": { "type": "Polygon", "coordinates": [[[105.747, 20.960], [105.7473, 20.960], [105.7473, 20.9603], [105.747, 20.9603], [105.747, 20.960]]] },
+      "properties": { "_layer": "buildings", "uid": "fixture-building-a10", "code": "A10", "name": "A10", "type": "cong_vu", "status": "active", "num_floors": 30, "floor_height": 3, "height": 100 }
+    },
+    {
+      "type": "Feature",
+      "id": 28,
+      "geometry": { "type": "Polygon", "coordinates": [[[105.748, 20.960], [105.7483, 20.960], [105.7483, 20.9603], [105.748, 20.9603], [105.748, 20.960]]] },
+      "properties": { "_layer": "buildings", "uid": "fixture-building-d6-old", "code": "D6", "name": "D6", "num_floors": 15, "floor_height": 35, "height": 2 }
+    },
+    {
+      "type": "Feature",
+      "id": 29,
+      "geometry": { "type": "Polygon", "coordinates": [[[105.749, 20.960], [105.7493, 20.960], [105.7493, 20.9603], [105.749, 20.9603], [105.749, 20.960]]] },
+      "properties": { "_layer": "buildings", "uid": "fixture-building-d5", "code": "D5", "name": "D5", "num_floors": 15, "floor_height": 35, "height": 2 }
+    },
+    {
+      "type": "Feature",
+      "id": 1,
+      "geometry": { "type": "Polygon", "coordinates": [[[105.750, 20.960], [105.7503, 20.960], [105.7503, 20.9603], [105.750, 20.9603], [105.750, 20.960]]] },
+      "properties": { "_layer": "parking_lots", "uid": "fixture-parking-01", "type": "bai_do_xe_may", "name": "Fixture Parking", "capacity": 20 }
+    },
+    {
+      "type": "Feature",
+      "id": 1,
+      "geometry": { "type": "MultiLineString", "coordinates": [[[105.745, 20.960], [105.746, 20.960]]] },
+      "properties": { "_layer": "clipped", "highway": "service" }
+    },
+    {
+      "type": "Feature",
+      "id": 1,
+      "geometry": { "type": "Polygon", "coordinates": [[[105.745, 20.960], [105.7452, 20.960], [105.7452, 20.9602], [105.745, 20.9602], [105.745, 20.960]]] },
+      "properties": { "_layer": "green_sports", "name": "Fixture Green" }
+    }
+  ]
+}
