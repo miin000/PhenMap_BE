@@ -29,6 +29,7 @@ export type LayoutRoomInput = {
   name: string;
   capacity: number | null;
   position_note: string | null;
+  attributes?: Record<string, unknown>;
   state: LayoutRoomState;
   confirm_delete?: boolean;
   snap_disabled?: boolean;
@@ -40,7 +41,15 @@ export type LayoutRoomInput = {
   width_m?: number | null;
   depth_m?: number | null;
 };
-export type LayoutSnapshot = { rooms: LayoutRoomInput[] };
+export type LayoutGroupInput = {
+  id: string;
+  kind: 'adjacent' | 'connected' | 'other';
+  members: string[];
+  source_notation?: string | null;
+  is_new?: boolean;
+  deleted?: boolean;
+};
+export type LayoutSnapshot = { rooms: LayoutRoomInput[]; groups?: LayoutGroupInput[] };
 export type FloorLayoutPayload = LayoutSnapshot & { expected_version: number };
 export type BuildingLayoutConfigPayload = {
   room_depth_m: number | null;
@@ -164,6 +173,7 @@ export class FloorLayoutService {
     return {
       change_set_id: draft.id, status: draft.status, floor_id: draft.scope_floor_id,
       expected_version: draft.based_layout_version, rooms: draft.draft_payload.rooms ?? [],
+      groups: draft.draft_payload.groups ?? await this.readGroups(this.db, draft.scope_floor_id),
       layout: await this.getLayout(draft.scope_floor_id, actor),
       version_conflict: current.layout_version !== draft.based_layout_version,
       current_version: current.layout_version,
@@ -205,15 +215,17 @@ export class FloorLayoutService {
       const context = await this.loadContext(client, floorId);
       assertExpectedVersion(body.expected_version, context.layout_version);
       const id = randomUUID();
+      const groups = body.groups ?? await this.readGroups(client, floorId);
       const result = await client.query(`
         INSERT INTO facility.change_set (
           id,title,status,scope_floor_id,created_by,based_dataset_version_id,based_layout_version,draft_payload
         ) VALUES ($1,$2,'draft',$3,$4,$5,$6,$7::jsonb)
         RETURNING id,status,created_at,based_dataset_version_id,based_layout_version,draft_payload`, [
         id, `Edit ${context.building_code} floor ${context.floor_level}`, floorId, actor.sub,
-        dataset.id, context.layout_version, JSON.stringify({ rooms: body.rooms }),
+        dataset.id, context.layout_version, JSON.stringify({ rooms: body.rooms, groups }),
       ]);
       const validation = await this.validateSnapshot(client, floorId, body.rooms, context);
+      validation.push(...await this.validateGroups(client, floorId, groups, body.rooms));
       await this.audit(client, actor.sub, 'layout.draft.create', floorId, 'success', {
         change_set_id: id, expected_version: body.expected_version,
       });
@@ -252,10 +264,12 @@ export class FloorLayoutService {
       if (body.expected_version !== draft.based_layout_version) {
         throw new ConflictException({ code: 'LAYOUT_VERSION_CONFLICT', expected_version: draft.based_layout_version, current_version: context.layout_version });
       }
+      const groups = body.groups ?? await this.readGroups(client, draft.scope_floor_id);
       await client.query('UPDATE facility.change_set SET draft_payload=$2::jsonb WHERE id=$1', [
-        changeSetId, JSON.stringify({ rooms: body.rooms }),
+        changeSetId, JSON.stringify({ rooms: body.rooms, groups }),
       ]);
       const validation = await this.validateSnapshot(client, draft.scope_floor_id, body.rooms, context);
+      validation.push(...await this.validateGroups(client, draft.scope_floor_id, groups, body.rooms));
       await this.audit(client, actor.sub, 'layout.draft.save', draft.scope_floor_id, 'success', {
         change_set_id: changeSetId, expected_version: body.expected_version,
       });
@@ -280,6 +294,8 @@ export class FloorLayoutService {
     const context = await this.loadContext(this.db, draft.scope_floor_id);
     const versionConflict = draft.based_layout_version !== context.layout_version;
     const issues = await this.validateSnapshot(this.db, draft.scope_floor_id, draft.draft_payload.rooms ?? [], context);
+    issues.push(...await this.validateGroups(this.db, draft.scope_floor_id,
+      draft.draft_payload.groups ?? await this.readGroups(this.db, draft.scope_floor_id), draft.draft_payload.rooms ?? []));
     if (versionConflict) issues.unshift({
       rule: 'VERSION', code: 'LAYOUT_VERSION_CONFLICT',
       message: `Draft is based on layout ${draft.based_layout_version}; current layout is ${context.layout_version}.`,
@@ -313,7 +329,9 @@ export class FloorLayoutService {
         throw new ConflictException({ code: 'LAYOUT_VERSION_CONFLICT', expected_version: draft.based_layout_version, current_version: context.layout_version });
       }
       const rooms = draft.draft_payload.rooms ?? [];
+      const groups = draft.draft_payload.groups ?? await this.readGroups(client, draft.scope_floor_id);
       const issues = await this.validateSnapshot(client, draft.scope_floor_id, rooms, context);
+      issues.push(...await this.validateGroups(client, draft.scope_floor_id, groups, rooms));
       if (issues.length) {
         throw new ConflictException({ code: 'LAYOUT_VALIDATION_FAILED', message: 'Resolve every server validation issue before publishing.', issues });
       }
@@ -330,6 +348,7 @@ export class FloorLayoutService {
         layoutVersionId, draft.scope_floor_id, nextLayoutVersion, changeSetId, actor.sub, publishedAt,
       ]);
       await this.applyRoomLayout(client, draft.scope_floor_id, context, rooms, layoutVersionId, publishedAt);
+      await this.applyRoomGroups(client, draft.scope_floor_id, groups, rooms);
       await this.facilityEditor.cloneLayoutDatasetSnapshot(
         client, activeDataset.id, nextDatasetId, publishedAt, changeSetId,
       );
@@ -395,12 +414,12 @@ export class FloorLayoutService {
       has_capacity: item.has_capacity,
     }]));
     const roomRows = await client.query<QueryResultRow & {
-      id: string; code: string; room_type: string; name: string; capacity: number | null;
+      id: string; code: string; room_type: string; name: string; capacity: number | null; attributes: Record<string, unknown>;
       position_note: string | null; status: string; x: number | null; y: number | null;
       width_m: number | null; depth_m: number | null;
       asset_count: number; report_count: number;
     }>(`
-      SELECT r.id,r.code,rt.code AS room_type,r.name,r.capacity,r.position_note,r.status,
+      SELECT r.id,r.code,rt.code AS room_type,r.name,r.capacity,r.position_note,r.attributes,r.status,
         g.x,g.y,g.width_m,g.depth_m,
         (SELECT count(*)::integer FROM facility.asset a WHERE a.room_id=r.id AND a.status<>'archived') AS asset_count,
         (SELECT count(*)::integer FROM report.room_asset_reference rr WHERE rr.room_id=r.id) AS report_count
@@ -422,6 +441,7 @@ export class FloorLayoutService {
       rooms: roomRows.rows.map((room) => ({
         room_id: room.id, code: room.code, room_type: room.room_type, name: room.name,
         capacity: room.capacity == null ? null : Number(room.capacity), position_note: room.position_note,
+        attributes: room.attributes ?? {},
         asset_count: Number(room.asset_count ?? 0), report_count: Number(room.report_count ?? 0),
         state: room.x == null || room.y == null || room.width_m == null || room.depth_m == null ? 'unplaced' : 'placed',
         is_new: false,
@@ -479,6 +499,9 @@ export class FloorLayoutService {
       if (!type) {
         issues.push(issue('ROOM_TYPE', 'ROOM_TYPE_NOT_FOUND', `Room type ${room.room_type} does not exist.`, room));
         continue;
+      }
+      if (!type.has_capacity && room.capacity != null) {
+        issues.push(issue('ROOM_TYPE', 'ROOM_CAPACITY_NOT_SUPPORTED', `Room type ${room.room_type} does not support capacity.`, room));
       }
       const rect = roomRect(room);
       if (!rect) {
@@ -588,16 +611,16 @@ export class FloorLayoutService {
       if (!roomType.rowCount) throw new BadRequestException(`Unknown room type '${room.room_type}'.`);
       const status = room.state === 'placed' ? 'active' : 'unplaced';
       if (room.is_new) {
-        await client.query(`INSERT INTO facility.room(id,building_id,floor_id,code,room_type_id,name,capacity,position_note,status,source_ref)
-          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,'floor-editor')`, [
+        await client.query(`INSERT INTO facility.room(id,building_id,floor_id,code,room_type_id,name,capacity,position_note,attributes,status,source_ref)
+          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10,'floor-editor')`, [
           room.room_id, context.building_id, floorId, room.code.trim(), roomType.rows[0]!.id,
-          room.name.trim(), room.capacity, room.position_note, status,
+          room.name.trim(), room.capacity, room.position_note, JSON.stringify(room.attributes ?? {}), status,
         ]);
       } else {
         const updated = await client.query(`UPDATE facility.room SET code=$3,room_type_id=$4,name=$5,
-          capacity=$6,position_note=$7,status=$8 WHERE id=$1 AND floor_id=$2 RETURNING id`, [
+          capacity=$6,position_note=$7,attributes=$8::jsonb,status=$9 WHERE id=$1 AND floor_id=$2 RETURNING id`, [
           room.room_id, floorId, room.code.trim(), roomType.rows[0]!.id,
-          room.name.trim(), room.capacity, room.position_note, status,
+          room.name.trim(), room.capacity, room.position_note, JSON.stringify(room.attributes ?? {}), status,
         ]);
         if (!updated.rowCount) throw new ConflictException({ code: 'ROOM_SCOPE_CHANGED', room_id: room.room_id, message: 'A room in this draft no longer belongs to this floor.' });
       }
@@ -624,6 +647,91 @@ export class FloorLayoutService {
         room.room_id, rect.x, rect.y, rect.width, rect.height, layoutVersionId, at,
         floorId, context.building_id, context.dataset_version_id,
       ]);
+    }
+  }
+
+  private async readGroups(client: Pool | PoolClient, floorId: string): Promise<LayoutGroupInput[]> {
+    const result = await client.query<QueryResultRow & {
+      id: string; kind: LayoutGroupInput['kind']; source_notation: string | null; members: string[];
+    }>(`
+      SELECT g.id,g.kind,g.source_notation,
+        COALESCE(array_agg(m.room_id::text ORDER BY m.sort_order) FILTER (WHERE m.room_id IS NOT NULL),'{}') AS members
+      FROM facility.room_group g LEFT JOIN facility.room_group_member m ON m.group_id=g.id
+      WHERE g.floor_id=$1 GROUP BY g.id ORDER BY g.created_at,g.id`, [floorId]);
+    return result.rows.map((row) => ({ ...row, members: row.members ?? [] }));
+  }
+
+  private async validateGroups(
+    client: Pool | PoolClient, floorId: string, groups: LayoutGroupInput[], rooms: LayoutRoomInput[],
+  ): Promise<RuleIssue[]> {
+    const issues: RuleIssue[] = [];
+    const existing = await client.query<{ id: string }>('SELECT id FROM facility.room_group WHERE floor_id=$1', [floorId]);
+    const existingIds = new Set(existing.rows.map((row) => row.id));
+    const seen = new Set<string>();
+    const roomIds = new Set(rooms.filter((room) => room.state !== 'deleted').map((room) => room.room_id));
+    for (const group of groups) {
+      if (seen.has(group.id)) issues.push({ rule: 'GROUP', code: 'DUPLICATE_GROUP_ID', message: `Group ${group.id} appears more than once.` });
+      seen.add(group.id);
+      if (group.is_new ? existingIds.has(group.id) : !existingIds.has(group.id)) {
+        issues.push({ rule: 'GROUP', code: group.is_new ? 'GROUP_ID_ALREADY_EXISTS' : 'GROUP_NOT_FOUND', message: `Group ${group.id} does not match this floor.` });
+      }
+      if (group.deleted) {
+        if (group.is_new) issues.push({ rule: 'GROUP', code: 'NEW_GROUP_DELETED', message: 'A new group cannot also be deleted.' });
+        continue;
+      }
+      if (!['adjacent', 'connected', 'other'].includes(group.kind)) {
+        issues.push({ rule: 'GROUP', code: 'GROUP_KIND_INVALID', message: `Group ${group.id} has an invalid kind.` });
+      }
+      const members = new Set<string>();
+      for (const roomId of group.members) {
+        if (members.has(roomId)) issues.push({ rule: 'GROUP', code: 'DUPLICATE_GROUP_MEMBER', message: `Group ${group.id} repeats a room.` });
+        members.add(roomId);
+        if (!roomIds.has(roomId)) issues.push({ rule: 'GROUP', code: 'GROUP_MEMBER_NOT_IN_LAYOUT', message: `Group ${group.id} references a room that is missing or archived.` });
+      }
+      if (members.size < 2) issues.push({ rule: 'GROUP', code: 'GROUP_TOO_SMALL', message: `Group ${group.id} must keep at least two rooms or be deleted.` });
+    }
+    for (const id of existingIds) {
+      if (!seen.has(id)) issues.push({ rule: 'GROUP', code: 'GROUP_MISSING_FROM_SNAPSHOT', message: `Existing group ${id} must remain in the draft or be marked deleted.` });
+    }
+    return issues;
+  }
+
+  private async applyRoomGroups(client: PoolClient, floorId: string, groups: LayoutGroupInput[], rooms: LayoutRoomInput[]) {
+    const oldGroups = await this.readGroups(client, floorId);
+    const oldPairs = adjacencyPairs(oldGroups);
+    const newPairs = adjacencyPairs(groups.filter((group) => !group.deleted));
+    for (const [key, pair] of oldPairs) {
+      if (!newPairs.has(key) && pair.source_notation) {
+        await client.query('DELETE FROM facility.room_adjacency WHERE room_a_id=$1 AND room_b_id=$2 AND source_notation IS NOT NULL', [pair.room_a_id, pair.room_b_id]);
+      }
+    }
+    for (const group of groups) {
+      if (group.deleted) {
+        await client.query('DELETE FROM facility.room_group WHERE id=$1 AND floor_id=$2', [group.id, floorId]);
+        continue;
+      }
+      if (group.is_new) {
+        await client.query('INSERT INTO facility.room_group(id,floor_id,kind,source_notation) VALUES($1,$2,$3,$4)', [group.id, floorId, group.kind, `editor:${group.id}`]);
+      } else {
+        await client.query('UPDATE facility.room_group SET kind=$3 WHERE id=$1 AND floor_id=$2', [group.id, floorId, group.kind]);
+      }
+      await client.query('DELETE FROM facility.room_group_member WHERE group_id=$1', [group.id]);
+      for (const [sortOrder, roomId] of group.members.entries()) {
+        await client.query('INSERT INTO facility.room_group_member(group_id,room_id,sort_order) VALUES($1,$2,$3)', [group.id, roomId, sortOrder]);
+      }
+    }
+    const sourceByGroup = new Map(oldGroups.map((group) => [group.id, group.source_notation ?? null]));
+    const roomIds = new Set(rooms.filter((room) => room.state !== 'deleted').map((room) => room.room_id));
+    for (const group of groups.filter((item) => !item.deleted && item.kind === 'adjacent')) {
+      const source = sourceByGroup.get(group.id) ?? null;
+      for (let index = 0; index < group.members.length - 1; index += 1) {
+        const left = group.members[index]!; const right = group.members[index + 1]!;
+        if (!roomIds.has(left) || !roomIds.has(right)) continue;
+        const [roomAId, roomBId] = left < right ? [left, right] : [right, left];
+        await client.query(`INSERT INTO facility.room_adjacency(room_a_id,room_b_id,source_notation,verified)
+          VALUES($1,$2,$3,true) ON CONFLICT(room_a_id,room_b_id) DO UPDATE SET
+          source_notation=COALESCE(EXCLUDED.source_notation,facility.room_adjacency.source_notation),verified=true`, [roomAId, roomBId, source]);
+      }
     }
   }
 
@@ -679,8 +787,40 @@ function validatePayload(body: FloorLayoutPayload) {
     if (typeof room.name !== 'string' || !room.name.trim() || room.name.length > 200) throw new BadRequestException(`Room ${room.code} needs a name of 1 to 200 characters.`);
     if (!['placed', 'unplaced', 'deleted'].includes(room.state)) throw new BadRequestException(`Room ${room.code} has an invalid state.`);
     if (room.capacity != null && (!Number.isInteger(room.capacity) || room.capacity < 0)) throw new BadRequestException(`Room ${room.code} has an invalid capacity.`);
+    if (room.attributes != null && (!isRecord(room.attributes) || JSON.stringify(room.attributes).length > 32_768)) {
+      throw new BadRequestException(`Room ${room.code} attributes must be a JSON object no larger than 32 KB.`);
+    }
     if (room.state === 'placed' && !roomRect(room)) throw new BadRequestException(`Placed room ${room.code} needs a valid local rectangle.`);
   }
+  if (body.groups !== undefined) {
+    if (!Array.isArray(body.groups) || body.groups.length > 200) throw new BadRequestException('groups must be an array with at most 200 entries.');
+    for (const group of body.groups) {
+      if (!group || !isUuid(group.id)) throw new BadRequestException('Every group needs a UUID id.');
+      if (!['adjacent', 'connected', 'other'].includes(group.kind)) throw new BadRequestException(`Group ${group.id} has an invalid kind.`);
+      if (!Array.isArray(group.members) || group.members.length > 500 || group.members.some((id) => !isUuid(id))) {
+        throw new BadRequestException(`Group ${group.id} needs a list of room UUIDs.`);
+      }
+      if (group.is_new !== undefined && typeof group.is_new !== 'boolean') throw new BadRequestException(`Group ${group.id} has an invalid is_new flag.`);
+      if (group.deleted !== undefined && typeof group.deleted !== 'boolean') throw new BadRequestException(`Group ${group.id} has an invalid deleted flag.`);
+    }
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function adjacencyPairs(groups: LayoutGroupInput[]) {
+  const pairs = new Map<string, { room_a_id: string; room_b_id: string; source_notation: string | null }>();
+  for (const group of groups.filter((item) => !item.deleted && item.kind === 'adjacent')) {
+    for (let index = 0; index < group.members.length - 1; index += 1) {
+      const left = group.members[index]!; const right = group.members[index + 1]!;
+      const [room_a_id, room_b_id] = left < right ? [left, right] : [right, left];
+      const key = `${room_a_id}:${room_b_id}`;
+      if (!pairs.has(key)) pairs.set(key, { room_a_id, room_b_id, source_notation: group.source_notation ?? null });
+    }
+  }
+  return pairs;
 }
 
 function validateBuildingConfig(body: BuildingLayoutConfigPayload) {
