@@ -12,15 +12,18 @@ import { FloorLayoutController } from './floor-layout.controller.js';
 import { FloorLayoutService } from './floor-layout.service.js';
 import { RoomTypeController, RoomDetailController } from './room-management.controller.js';
 import { RoomManagementService } from './room-management.service.js';
+import { AssetManagementController } from './asset-management.controller.js';
+import { AssetManagementService } from './asset-management.service.js';
 
 @Module({
-  controllers: [FacilityMapController, FacilityEditorController, MapConfigAliasController, RoomImportController, FloorLayoutController, RoomTypeController, RoomDetailController],
+  controllers: [FacilityMapController, FacilityEditorController, MapConfigAliasController, RoomImportController, FloorLayoutController, RoomTypeController, RoomDetailController, AssetManagementController],
   providers: [
     FacilityMapService,
     FacilityEditorService,
     RoomImportService,
     FloorLayoutService,
     RoomManagementService,
+    AssetManagementService,
     EditorAuthGuard,
     { provide: FACILITY_DB, useFactory: createFacilityPool },
   ],

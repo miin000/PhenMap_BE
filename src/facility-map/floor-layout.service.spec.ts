@@ -1,6 +1,6 @@
 import type { Pool } from 'pg';
 import { describe, expect, it, vi } from 'vitest';
-import type { LayoutRoomInput } from './floor-layout.service.js';
+import type { LayoutAssetInput, LayoutRoomInput } from './floor-layout.service.js';
 import { FloorLayoutService } from './floor-layout.service.js';
 
 const boundary = [
@@ -73,5 +73,41 @@ describe('FloorLayoutService server validation', () => {
   it('rechecks R11 floor containment inside the building footprint', async () => {
     expect((await validate([room()], { ...baseContext, floor_inside_footprint: false }))
       .some((issue) => issue.code === 'FLOOR_OUTSIDE_BUILDING')).toBe(true);
+  });
+
+  it('rechecks asset collisions on the server before publishing a layout', async () => {
+    const query = vi.fn(async (sql: string) => {
+      if (sql.includes('FROM facility.asset a')) return { rows: [], rowCount: 0 };
+      if (sql.includes('FROM facility.asset_type ORDER BY')) {
+        return {
+          rows: [{
+            code: 'DESK_1', default_width_m: 2, default_depth_m: 1,
+            min_width_m: null, max_width_m: null, min_depth_m: null, max_depth_m: null,
+            resizable: false, rotatable: false,
+          }],
+          rowCount: 1,
+        };
+      }
+      if (sql.includes('FROM facility.app_parameter')) {
+        return { rows: [{ key: 'layout.asset_overlap_matrix', value: {} }], rowCount: 1 };
+      }
+      return { rows: [], rowCount: 0 };
+    });
+    const service = new FloorLayoutService({ query } as unknown as Pool, {} as never);
+    const method = (service as unknown as {
+      validateAssetSnapshot: (
+        client: Pool, floorId: string, assets: LayoutAssetInput[],
+        rooms: LayoutRoomInput[], context: typeof baseContext,
+      ) => Promise<{ code: string }[]>;
+    }).validateAssetSnapshot.bind(service);
+    const assets: LayoutAssetInput[] = [
+      { asset_id: uuidA, room_id: uuidB, asset_type: 'DESK_1', state: 'placed', x: 1, y: 1, width_m: 2, depth_m: 1, rotation_deg: 0, quantity: 1, z_order: 0, is_new: true },
+      { asset_id: '00000000-0000-4000-8000-000000000012', room_id: uuidB, asset_type: 'DESK_1', state: 'placed', x: 1, y: 1, width_m: 2, depth_m: 1, rotation_deg: 0, quantity: 1, z_order: 1, is_new: true },
+    ];
+    const issues = await method(
+      { query } as unknown as Pool, baseContext.floor_id, assets,
+      [room({ room_id: uuidB })], baseContext,
+    );
+    expect(issues.some((issue) => issue.code === 'ASSET_COLLISION')).toBe(true);
   });
 });

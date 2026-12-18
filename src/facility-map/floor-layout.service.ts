@@ -12,6 +12,11 @@ import {
   rectWithinPolygon,
   resizeRoomWidth,
   roomOverlaps,
+  validateAssetLayout,
+  type AssetRulePlacement,
+  type AssetRuleRoom,
+  type AssetRuleType,
+  type CollisionPolicy,
   type Boundary,
   type Point,
   type Rect,
@@ -49,7 +54,13 @@ export type LayoutGroupInput = {
   is_new?: boolean;
   deleted?: boolean;
 };
-export type LayoutSnapshot = { rooms: LayoutRoomInput[]; groups?: LayoutGroupInput[] };
+export type LayoutAssetInput = AssetRulePlacement & {
+  quantity: number;
+  attributes?: Record<string, unknown>;
+  z_order: number;
+  is_new?: boolean;
+};
+export type LayoutSnapshot = { rooms: LayoutRoomInput[]; groups?: LayoutGroupInput[]; assets?: LayoutAssetInput[] };
 export type FloorLayoutPayload = LayoutSnapshot & { expected_version: number };
 export type BuildingLayoutConfigPayload = {
   room_depth_m: number | null;
@@ -61,7 +72,7 @@ export type BuildingLayoutConfigPayload = {
 };
 
 type CurrentRoom = LayoutRoomInput & { room_id: string; is_new: false };
-type RuleIssue = { rule: string; code: string; message: string; room_id?: string; room_code?: string };
+type RuleIssue = { rule: string; code: string; message: string; room_id?: string; room_code?: string; asset_id?: string };
 type FloorContext = {
   floor_id: string;
   building_id: string;
@@ -155,6 +166,9 @@ export class FloorLayoutService {
       room_types: [...context.room_types.values()],
       rooms: context.rooms,
       groups: groups.rows,
+      asset_types: await this.readAssetTypes(this.db),
+      assets: await this.readAssets(this.db, floorId),
+      asset_policy: await this.readAssetPolicy(this.db),
     };
   }
 
@@ -174,6 +188,7 @@ export class FloorLayoutService {
       change_set_id: draft.id, status: draft.status, floor_id: draft.scope_floor_id,
       expected_version: draft.based_layout_version, rooms: draft.draft_payload.rooms ?? [],
       groups: draft.draft_payload.groups ?? await this.readGroups(this.db, draft.scope_floor_id),
+      assets: draft.draft_payload.assets ?? await this.readAssets(this.db, draft.scope_floor_id),
       layout: await this.getLayout(draft.scope_floor_id, actor),
       version_conflict: current.layout_version !== draft.based_layout_version,
       current_version: current.layout_version,
@@ -216,16 +231,18 @@ export class FloorLayoutService {
       assertExpectedVersion(body.expected_version, context.layout_version);
       const id = randomUUID();
       const groups = body.groups ?? await this.readGroups(client, floorId);
+      const assets = body.assets ?? await this.readAssets(client, floorId);
       const result = await client.query(`
         INSERT INTO facility.change_set (
           id,title,status,scope_floor_id,created_by,based_dataset_version_id,based_layout_version,draft_payload
         ) VALUES ($1,$2,'draft',$3,$4,$5,$6,$7::jsonb)
         RETURNING id,status,created_at,based_dataset_version_id,based_layout_version,draft_payload`, [
         id, `Edit ${context.building_code} floor ${context.floor_level}`, floorId, actor.sub,
-        dataset.id, context.layout_version, JSON.stringify({ rooms: body.rooms, groups }),
+        dataset.id, context.layout_version, JSON.stringify({ rooms: body.rooms, groups, assets }),
       ]);
       const validation = await this.validateSnapshot(client, floorId, body.rooms, context);
       validation.push(...await this.validateGroups(client, floorId, groups, body.rooms));
+      validation.push(...await this.validateAssetSnapshot(client, floorId, assets, body.rooms, context));
       await this.audit(client, actor.sub, 'layout.draft.create', floorId, 'success', {
         change_set_id: id, expected_version: body.expected_version,
       });
@@ -265,11 +282,13 @@ export class FloorLayoutService {
         throw new ConflictException({ code: 'LAYOUT_VERSION_CONFLICT', expected_version: draft.based_layout_version, current_version: context.layout_version });
       }
       const groups = body.groups ?? await this.readGroups(client, draft.scope_floor_id);
+      const assets = body.assets ?? await this.readAssets(client, draft.scope_floor_id);
       await client.query('UPDATE facility.change_set SET draft_payload=$2::jsonb WHERE id=$1', [
-        changeSetId, JSON.stringify({ rooms: body.rooms, groups }),
+        changeSetId, JSON.stringify({ rooms: body.rooms, groups, assets }),
       ]);
       const validation = await this.validateSnapshot(client, draft.scope_floor_id, body.rooms, context);
       validation.push(...await this.validateGroups(client, draft.scope_floor_id, groups, body.rooms));
+      validation.push(...await this.validateAssetSnapshot(client, draft.scope_floor_id, assets, body.rooms, context));
       await this.audit(client, actor.sub, 'layout.draft.save', draft.scope_floor_id, 'success', {
         change_set_id: changeSetId, expected_version: body.expected_version,
       });
@@ -293,9 +312,12 @@ export class FloorLayoutService {
     if (draft.created_by !== actor.sub && actor.role !== 'Admin') throw new ForbiddenException('Only the draft owner or an Admin can validate this change set.');
     const context = await this.loadContext(this.db, draft.scope_floor_id);
     const versionConflict = draft.based_layout_version !== context.layout_version;
-    const issues = await this.validateSnapshot(this.db, draft.scope_floor_id, draft.draft_payload.rooms ?? [], context);
+    const rooms = draft.draft_payload.rooms ?? [];
+    const assets = draft.draft_payload.assets ?? await this.readAssets(this.db, draft.scope_floor_id);
+    const issues = await this.validateSnapshot(this.db, draft.scope_floor_id, rooms, context);
     issues.push(...await this.validateGroups(this.db, draft.scope_floor_id,
-      draft.draft_payload.groups ?? await this.readGroups(this.db, draft.scope_floor_id), draft.draft_payload.rooms ?? []));
+      draft.draft_payload.groups ?? await this.readGroups(this.db, draft.scope_floor_id), rooms));
+    issues.push(...await this.validateAssetSnapshot(this.db, draft.scope_floor_id, assets, rooms, context));
     if (versionConflict) issues.unshift({
       rule: 'VERSION', code: 'LAYOUT_VERSION_CONFLICT',
       message: `Draft is based on layout ${draft.based_layout_version}; current layout is ${context.layout_version}.`,
@@ -330,8 +352,10 @@ export class FloorLayoutService {
       }
       const rooms = draft.draft_payload.rooms ?? [];
       const groups = draft.draft_payload.groups ?? await this.readGroups(client, draft.scope_floor_id);
+      const assets = draft.draft_payload.assets ?? await this.readAssets(client, draft.scope_floor_id);
       const issues = await this.validateSnapshot(client, draft.scope_floor_id, rooms, context);
       issues.push(...await this.validateGroups(client, draft.scope_floor_id, groups, rooms));
+      issues.push(...await this.validateAssetSnapshot(client, draft.scope_floor_id, assets, rooms, context));
       if (issues.length) {
         throw new ConflictException({ code: 'LAYOUT_VALIDATION_FAILED', message: 'Resolve every server validation issue before publishing.', issues });
       }
@@ -348,6 +372,7 @@ export class FloorLayoutService {
         layoutVersionId, draft.scope_floor_id, nextLayoutVersion, changeSetId, actor.sub, publishedAt,
       ]);
       await this.applyRoomLayout(client, draft.scope_floor_id, context, rooms, layoutVersionId, publishedAt);
+      await this.applyAssetLayout(client, draft.scope_floor_id, assets, layoutVersionId);
       await this.applyRoomGroups(client, draft.scope_floor_id, groups, rooms);
       await this.facilityEditor.cloneLayoutDatasetSnapshot(
         client, activeDataset.id, nextDatasetId, publishedAt, changeSetId,
@@ -696,6 +721,173 @@ export class FloorLayoutService {
     return issues;
   }
 
+  private async validateAssetSnapshot(
+    client: Pool | PoolClient,
+    floorId: string,
+    assets: LayoutAssetInput[],
+    rooms: LayoutRoomInput[],
+    context: FloorContext,
+  ): Promise<RuleIssue[]> {
+    const issues: RuleIssue[] = [];
+    const currentAssets = await this.readAssets(client, floorId);
+    const currentById = new Map(currentAssets.map((asset) => [asset.asset_id, asset]));
+    const roomById = new Map(rooms.map((room) => [room.room_id, room]));
+    const seen = new Set<string>();
+
+    for (const asset of assets) {
+      if (seen.has(asset.asset_id)) {
+        issues.push({ rule: 'R8', code: 'DUPLICATE_ASSET_ID', message: `Asset ${asset.asset_id} appears more than once.`, asset_id: asset.asset_id });
+      }
+      seen.add(asset.asset_id);
+      const current = currentById.get(asset.asset_id);
+      if (asset.is_new ? current != null : current == null) {
+        issues.push({
+          rule: 'R8', code: asset.is_new ? 'ASSET_ID_ALREADY_EXISTS' : 'ASSET_NOT_FOUND',
+          message: asset.is_new ? `Asset ID ${asset.asset_id} already exists.` : `Asset ${asset.asset_id} is not active on this floor.`,
+          asset_id: asset.asset_id,
+        });
+      }
+      if (current && current.room_id !== asset.room_id) {
+        issues.push({ rule: 'R8', code: 'ASSET_ROOM_CHANGE_NOT_ALLOWED', message: `Asset ${asset.code ?? asset.asset_id} cannot be moved to another room.`, room_id: asset.room_id, asset_id: asset.asset_id });
+      }
+      if (asset.is_new && asset.state === 'deleted') {
+        issues.push({ rule: 'R8', code: 'NEW_ASSET_DELETED', message: 'A new asset cannot also be deleted.', room_id: asset.room_id, asset_id: asset.asset_id });
+      }
+      const room = roomById.get(asset.room_id);
+      if (!room || room.state === 'deleted') {
+        if (asset.state !== 'deleted') {
+          issues.push({ rule: 'R7', code: 'ASSET_ROOM_NOT_IN_LAYOUT', message: `Asset ${asset.code ?? asset.asset_id} references a room that is missing or archived.`, room_id: asset.room_id, asset_id: asset.asset_id });
+        }
+      }
+    }
+
+    for (const current of currentAssets) {
+      if (seen.has(current.asset_id)) continue;
+      const room = roomById.get(current.room_id);
+      if (room?.state === 'deleted' && room.confirm_delete) continue;
+      issues.push({
+        rule: 'R8', code: 'ASSET_MISSING_FROM_SNAPSHOT',
+        message: `Asset ${current.code ?? current.asset_id} must remain in the full asset snapshot or be marked deleted.`,
+        room_id: current.room_id, asset_id: current.asset_id,
+      });
+    }
+
+    const catalog = await this.readAssetTypes(client);
+    const policy = await this.readAssetPolicy(client);
+    const ruleRooms = rooms.map(assetRuleRoom);
+    const previousRooms = context.rooms.map(assetRuleRoom);
+    const ruleIssues = validateAssetLayout(
+      ruleRooms,
+      assets,
+      catalog,
+      policy,
+      previousRooms,
+      currentAssets,
+    );
+    issues.push(...ruleIssues.map((entry) => ({
+      rule: entry.rule, code: entry.code, message: entry.message,
+      room_id: entry.room_id, room_code: entry.room_code, asset_id: entry.asset_id,
+    })));
+    return deduplicateIssues(issues);
+  }
+
+  private async readAssetTypes(client: Pool | PoolClient) {
+    const result = await client.query<QueryResultRow & AssetRuleType & {
+      id: string; name: string; category: string; default_height_m: number | null;
+      shape: string; icon_key: string | null; countable: boolean; attributes_schema: Record<string, unknown>;
+    }>(`SELECT id,code,name,category,
+        default_width_m::double precision AS default_width_m,default_depth_m::double precision AS default_depth_m,
+        default_height_m::double precision AS default_height_m,min_width_m::double precision AS min_width_m,
+        max_width_m::double precision AS max_width_m,min_depth_m::double precision AS min_depth_m,
+        max_depth_m::double precision AS max_depth_m,shape,icon_key,resizable,rotatable,countable,attributes_schema
+      FROM facility.asset_type ORDER BY category,code`);
+    return result.rows;
+  }
+
+  private async readAssetPolicy(client: Pool | PoolClient): Promise<CollisionPolicy> {
+    const result = await client.query<{ key: string; value: unknown }>(
+      `SELECT key,value FROM facility.app_parameter WHERE key=ANY($1::text[])`,
+      [['layout.asset_overlap_matrix', 'layout.min_asset_gap_m']],
+    );
+    const values = new Map(result.rows.map((row) => [row.key, row.value]));
+    const matrix = values.get('layout.asset_overlap_matrix');
+    const allowedOverlap: Record<string, Record<string, boolean>> = {};
+    if (isRecord(matrix)) {
+      for (const [source, targets] of Object.entries(matrix)) {
+        if (!isRecord(targets)) continue;
+        allowedOverlap[source] = Object.fromEntries(
+          Object.entries(targets).filter((entry): entry is [string, boolean] => typeof entry[1] === 'boolean'),
+        );
+      }
+    }
+    const minGap = Number(values.get('layout.min_asset_gap_m') ?? 0);
+    return { minGapM: Number.isFinite(minGap) && minGap >= 0 ? minGap : 0, allowedOverlap };
+  }
+
+  private async readAssets(client: Pool | PoolClient, floorId: string): Promise<LayoutAssetInput[]> {
+    const result = await client.query<QueryResultRow & LayoutAssetInput>(`
+      SELECT a.id AS asset_id,a.room_id,at.code AS asset_type,a.code,a.quantity,a.attributes,
+        p.x::double precision AS x,p.y::double precision AS y,
+        p.rotation_deg::double precision AS rotation_deg,p.width_m::double precision AS width_m,
+        p.depth_m::double precision AS depth_m,p.z_order,'placed'::text AS state,false AS is_new
+      FROM facility.asset a
+      JOIN facility.room r ON r.id=a.room_id
+      JOIN facility.asset_type at ON at.id=a.asset_type_id
+      JOIN facility.layout_version lv ON lv.id=(
+        SELECT current.id FROM facility.layout_version current
+        WHERE current.floor_id=r.floor_id ORDER BY current.version DESC LIMIT 1
+      )
+      JOIN facility.asset_placement p ON p.asset_id=a.id AND p.layout_version_id=lv.id
+      WHERE r.floor_id=$1 AND a.status='active'
+      ORDER BY r.code,at.code,a.code,a.id`, [floorId]);
+    return result.rows.map((row) => ({
+      ...row,
+      x: Number(row.x), y: Number(row.y),
+      rotation_deg: Number(row.rotation_deg), width_m: Number(row.width_m), depth_m: Number(row.depth_m),
+      quantity: Number(row.quantity), z_order: Number(row.z_order),
+      attributes: row.attributes ?? {}, is_new: false,
+    }));
+  }
+
+  private async applyAssetLayout(
+    client: PoolClient,
+    floorId: string,
+    assets: LayoutAssetInput[],
+    layoutVersionId: string,
+  ) {
+    for (const asset of assets) {
+      if (asset.state === 'deleted') {
+        if (!asset.is_new) {
+          await client.query("UPDATE facility.asset SET status='archived' WHERE id=$1 AND room_id IN (SELECT id FROM facility.room WHERE floor_id=$2)", [asset.asset_id, floorId]);
+        }
+        continue;
+      }
+      const type = await client.query<{ id: string }>('SELECT id FROM facility.asset_type WHERE code=$1', [asset.asset_type]);
+      if (!type.rowCount) throw new BadRequestException(`Unknown asset type '${asset.asset_type}'.`);
+      if (asset.is_new) {
+        await client.query(`INSERT INTO facility.asset(id,asset_type_id,room_id,code,quantity,status,attributes)
+          VALUES($1,$2,$3,$4,$5,'active',$6::jsonb)`, [
+          asset.asset_id, type.rows[0]!.id, asset.room_id, asset.code ?? null, asset.quantity,
+          JSON.stringify(asset.attributes ?? {}),
+        ]);
+      } else {
+        const updated = await client.query(`UPDATE facility.asset SET asset_type_id=$2,code=$3,quantity=$4,attributes=$5::jsonb
+          WHERE id=$1 AND room_id IN (SELECT id FROM facility.room WHERE floor_id=$6) AND status='active' RETURNING id`, [
+          asset.asset_id, type.rows[0]!.id, asset.code ?? null, asset.quantity,
+          JSON.stringify(asset.attributes ?? {}), floorId,
+        ]);
+        if (!updated.rowCount) {
+          throw new ConflictException({ code: 'ASSET_SCOPE_CHANGED', asset_id: asset.asset_id, message: 'An asset in this draft no longer belongs to this floor.' });
+        }
+      }
+      await client.query(`INSERT INTO facility.asset_placement(
+          asset_id,x,y,rotation_deg,width_m,depth_m,z_order,layout_version_id
+        ) VALUES($1,$2,$3,$4,$5,$6,$7,$8)`, [
+        asset.asset_id, asset.x, asset.y, asset.rotation_deg, asset.width_m, asset.depth_m, asset.z_order, layoutVersionId,
+      ]);
+    }
+  }
+
   private async applyRoomGroups(client: PoolClient, floorId: string, groups: LayoutGroupInput[], rooms: LayoutRoomInput[]) {
     const oldGroups = await this.readGroups(client, floorId);
     const oldPairs = adjacencyPairs(oldGroups);
@@ -804,6 +996,25 @@ function validatePayload(body: FloorLayoutPayload) {
       if (group.deleted !== undefined && typeof group.deleted !== 'boolean') throw new BadRequestException(`Group ${group.id} has an invalid deleted flag.`);
     }
   }
+  if (body.assets !== undefined) {
+    if (!Array.isArray(body.assets) || body.assets.length > 2000) throw new BadRequestException('assets must be an array with at most 2000 entries.');
+    for (const asset of body.assets) {
+      if (!asset || !isUuid(asset.asset_id) || !isUuid(asset.room_id)) throw new BadRequestException('Every asset needs UUID asset_id and room_id values.');
+      if (typeof asset.asset_type !== 'string' || !/^[A-Z0-9][A-Z0-9_-]{0,31}$/i.test(asset.asset_type.trim())) throw new BadRequestException(`Asset ${asset.asset_id} needs a valid asset type code.`);
+      if (!['placed', 'deleted'].includes(asset.state)) throw new BadRequestException(`Asset ${asset.asset_id} has an invalid state.`);
+      if (asset.code != null && (typeof asset.code !== 'string' || asset.code.length > 80)) throw new BadRequestException(`Asset ${asset.asset_id} code must be at most 80 characters.`);
+      if (!Number.isInteger(asset.quantity) || asset.quantity < 1 || asset.quantity > 100_000) throw new BadRequestException(`Asset ${asset.asset_id} has an invalid quantity.`);
+      if (asset.attributes != null && (!isRecord(asset.attributes) || JSON.stringify(asset.attributes).length > 32_768)) {
+        throw new BadRequestException(`Asset ${asset.asset_id} attributes must be a JSON object no larger than 32 KB.`);
+      }
+      if (!Number.isInteger(asset.z_order)) throw new BadRequestException(`Asset ${asset.asset_id} needs an integer z_order.`);
+      if (![asset.x, asset.y, asset.width_m, asset.depth_m, asset.rotation_deg].every(Number.isFinite)
+        || asset.width_m <= 0 || asset.depth_m <= 0 || Math.abs(asset.rotation_deg) > 3600) {
+        throw new BadRequestException(`Asset ${asset.asset_id} needs finite, positive geometry and rotation within 3600 degrees.`);
+      }
+      if (asset.is_new !== undefined && typeof asset.is_new !== 'boolean') throw new BadRequestException(`Asset ${asset.asset_id} has an invalid is_new flag.`);
+    }
+  }
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -840,6 +1051,13 @@ function roomRect(room: LayoutRoomInput): Rect | null {
   const [x, y, width, height] = values as number[];
   if (width <= 0 || height <= 0) return null;
   return { x, y, width, height };
+}
+
+function assetRuleRoom(room: LayoutRoomInput): AssetRuleRoom {
+  return {
+    room_id: room.room_id, code: room.code, state: room.state,
+    width_m: room.width_m ?? null, depth_m: room.depth_m ?? null,
+  };
 }
 
 function rectGap(a: Rect, b: Rect): number {
